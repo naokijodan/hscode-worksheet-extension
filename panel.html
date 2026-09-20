@@ -248,6 +248,50 @@
       </div>
     </div>
 
+    <!-- 申告価格の計算（販売価格 − 送料） -->
+    <div class="dv-group" id="dvGroup">
+      <div class="dv-group-title">申告価格の計算（販売価格 − 送料）</div>
+      <div class="dv-group-note">送料込みで販売している場合、税関申告価額は送料を除いた商品代金です。</div>
+
+      <div class="form-group">
+        <label for="dvRate">為替レート（1 USD = 円）</label>
+        <div class="dv-rate-row">
+          <input type="number" id="dvRate" min="0" step="0.01" placeholder="例: 157.89">
+          <button type="button" class="btn btn-outline btn-sm" id="dvFetchRate">今日のレートを取得</button>
+        </div>
+        <div class="field-note" id="dvRateInfo"></div>
+      </div>
+
+      <div class="form-group">
+        <label for="dvSalePrice">実際の販売価格（USD）</label>
+        <input type="number" id="dvSalePrice" min="0" step="0.01" placeholder="例: 80.00">
+      </div>
+
+      <div class="form-group">
+        <label>送料の内訳（円）</label>
+        <div class="field-note">CPaSSの「送料詳細」からこの3つを転記してください。「推定関税及び税金料金」「推定関税処理手数料」は含めません。空欄は0円として扱います。</div>
+        <div class="dv-ship-grid">
+          <div>
+            <label for="dvFreightJpy" class="dv-sublabel">運送料金</label>
+            <input type="number" id="dvFreightJpy" min="0" step="1" placeholder="0">
+          </div>
+          <div>
+            <label for="dvPeakJpy" class="dv-sublabel">混雑時割増金</label>
+            <input type="number" id="dvPeakJpy" min="0" step="1" placeholder="0">
+          </div>
+          <div>
+            <label for="dvFuelJpy" class="dv-sublabel">燃料割増金</label>
+            <input type="number" id="dvFuelJpy" min="0" step="1" placeholder="0">
+          </div>
+        </div>
+      </div>
+
+      <div id="dvResult" class="dv-result"></div>
+
+      <button type="button" class="btn btn-ghost btn-sm" id="dvApply" disabled>申告価格に反映</button>
+      <div class="field-note" id="dvApplyMsg"></div>
+    </div>
+
     <div id="resultMessage" class="message" style="display:none;"></div>
     <button class="btn btn-primary" id="goToConfirmBtn" style="margin-top:10px;">確認ウィザードへ進む →</button>
 

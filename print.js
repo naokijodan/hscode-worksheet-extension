@@ -10,6 +10,37 @@ function stripDots(s) {
   return (s == null ? '' : String(s)).replace(/[.\-\s]/g, '');
 }
 
+/** ワークシート印字用の1行（Basis行）を組み立てる。panel.js の同名関数の複製
+ *  （print.html は panel.js を読み込んでいないため、印刷ページ側にも必要）。
+ *  dvが無い、またはdv.appliedがfalseなら空文字を返す（反映済みの時だけ印字する）。 */
+function formatDeclaredValueNote(dv) {
+  if (!dv || !dv.applied) return '';
+
+  function formatJpy(n) {
+    var v = Math.round(Number(n) || 0);
+    var neg = v < 0;
+    v = Math.abs(v);
+    var s = String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return (neg ? '-' : '') + s;
+  }
+
+  function formatUsd(n) {
+    var v = Number(n);
+    if (!isFinite(v)) v = 0;
+    return v.toFixed(2);
+  }
+
+  var rateText = dv.rateDate
+    ? ('@ ' + formatUsd(dv.rate) + ' JPY/USD (ECB ' + dv.rateDate + ')')
+    : ('@ ' + formatUsd(dv.rate) + ' JPY/USD (manual rate)');
+
+  return 'Sale price ' + formatUsd(dv.salePrice) + ' USD − shipping ' +
+    formatJpy(dv.shipJpy) + ' JPY (freight ' + formatJpy(dv.freightJpy) +
+    ' + peak ' + formatJpy(dv.peakJpy) + ' + fuel ' + formatJpy(dv.fuelJpy) + ') ' +
+    rateText + ' = ' + formatUsd(dv.shipUsd) + ' USD → declared ' +
+    formatUsd(dv.declared) + ' USD';
+}
+
 function renderWorksheet(tableEl, p) {
   tableEl.innerHTML = '';
 
@@ -63,6 +94,9 @@ function renderWorksheet(tableEl, p) {
                              'ws-label', 'ws-section-value');
   addRow('Declared Value',   p.value ? (p.value + ' ' + (p.currency || 'USD')) : '',
                              'ws-label', 'ws-section-value');
+  if (p.dv && p.dv.applied) {
+    addRow('Basis', formatDeclaredValueNote(p.dv), 'ws-label', 'ws-section-value');
+  }
 
   // 輸出者情報
   addTitleRow('Shipper Information / 輸出者情報', 'ws-header');

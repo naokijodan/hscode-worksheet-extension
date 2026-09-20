@@ -58,6 +58,12 @@ var state = {
   value: '',
   currency: 'USD',
 
+  // 申告価格の計算（販売価格 − 送料）機能。null＝未使用（従来どおり#inputValueへ
+  // 手入力）。使い始めるとオブジェクトになる。
+  // { rate, rateDate, rateSource:'ECB'|'manual', salePrice,
+  //   freightJpy, peakJpy, fuelJpy, shipJpy, shipUsd, declared, applied }
+  dv: null,
+
   // 確認ウィザード
   confirmBlock: 1,
   confirmDone: false,
@@ -127,6 +133,84 @@ function clearAiUnverified() {
 /** Strip all dots, hyphens, and spaces from a code for display/storage. */
 function stripDots(s) {
   return (s == null ? '' : String(s)).replace(/[.\-\s]/g, '');
+}
+
+// -------------------------------------------------------
+// 申告価格の計算（販売価格 − 送料）— 純粋関数群
+// test_declared_value.js が panel.js からソースごと正規表現で抜き出して
+// 評価するため、他の関数に依存させず各関数を自己完結にしてある。
+// -------------------------------------------------------
+
+/** CPaSSの送料詳細のうち送料に当たる3項目（運送料金/混雑時割増金/燃料割増金、円）を
+ *  合計する。各値はNumber()で数値化し、空文字/NaNは0として扱う。
+ *  いずれかが負数なら合計はNaNを返す（呼び出し側でエラー扱いにするため）。 */
+function sumShippingJpy(freight, peak, fuel) {
+  var raw = [freight, peak, fuel];
+  var nums = raw.map(function(v) {
+    if (v === '' || v === null || v === undefined) return 0;
+    var n = Number(v);
+    return isNaN(n) ? 0 : n;
+  });
+  for (var i = 0; i < nums.length; i++) {
+    if (nums[i] < 0) return NaN;
+  }
+  return nums[0] + nums[1] + nums[2];
+}
+
+/** 販売価格（USD、送料込み）と送料合計（円）、為替レート（1USD=?円）から、
+ *  税関申告価額（商品代金のみ、USD）を逆算する。
+ *  戻り値: { ok:true, shipUsd, declared } または
+ *          { ok:false, reason:'invalid_rate'|'invalid_price'|'invalid_ship'|'ship_exceeds_price' } */
+function computeDeclaredValue(salePriceUsd, shipJpy, rate) {
+  function round2(x) {
+    return Math.round((x + Number.EPSILON) * 100) / 100;
+  }
+
+  var r = Number(rate);
+  if (!isFinite(r) || r <= 0) return { ok: false, reason: 'invalid_rate' };
+
+  var price = Number(salePriceUsd);
+  if (!isFinite(price) || price < 0) return { ok: false, reason: 'invalid_price' };
+
+  var ship = Number(shipJpy);
+  if (!isFinite(ship) || ship <= 0) return { ok: false, reason: 'invalid_ship' };
+
+  var shipUsd = round2(ship / r);
+  var declared = round2(price - shipUsd);
+
+  if (declared < 0) return { ok: false, reason: 'ship_exceeds_price' };
+
+  return { ok: true, shipUsd: shipUsd, declared: declared };
+}
+
+/** ワークシート印字用の1行（Basis行）を組み立てる。dvが無い、またはdv.appliedが
+ *  falseなら空文字を返す（反映済みの時だけ印字する）。 */
+function formatDeclaredValueNote(dv) {
+  if (!dv || !dv.applied) return '';
+
+  function formatJpy(n) {
+    var v = Math.round(Number(n) || 0);
+    var neg = v < 0;
+    v = Math.abs(v);
+    var s = String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return (neg ? '-' : '') + s;
+  }
+
+  function formatUsd(n) {
+    var v = Number(n);
+    if (!isFinite(v)) v = 0;
+    return v.toFixed(2);
+  }
+
+  var rateText = dv.rateDate
+    ? ('@ ' + formatUsd(dv.rate) + ' JPY/USD (ECB ' + dv.rateDate + ')')
+    : ('@ ' + formatUsd(dv.rate) + ' JPY/USD (manual rate)');
+
+  return 'Sale price ' + formatUsd(dv.salePrice) + ' USD − shipping ' +
+    formatJpy(dv.shipJpy) + ' JPY (freight ' + formatJpy(dv.freightJpy) +
+    ' + peak ' + formatJpy(dv.peakJpy) + ' + fuel ' + formatJpy(dv.fuelJpy) + ') ' +
+    rateText + ' = ' + formatUsd(dv.shipUsd) + ' USD → declared ' +
+    formatUsd(dv.declared) + ' USD';
 }
 
 /**
@@ -843,11 +927,183 @@ function showResult() {
   document.getElementById('inputQty').value = state.qty || 1;
   document.getElementById('inputValue').value = state.value || '';
   document.getElementById('inputCurrency').value = state.currency || 'USD';
+  restoreDvUi();
 
   showSection('sectionResult');
   saveProgress();
   renderCpscAlert(stripDots(leaf.htsus || state.leafKey || ''));
   updateHtsStatSuffixDisplay();
+}
+
+// -------------------------------------------------------
+// 申告価格の計算（販売価格 − 送料）— DOM連携
+// -------------------------------------------------------
+
+/** カンマ区切りの円表示（UI表示専用。formatDeclaredValueNote()内のformatJpy()とは
+ *  独立しているが、テストの対象外なので依存させて構わない）。 */
+function dvFormatJpy(n) {
+  var v = Math.round(Number(n) || 0);
+  var neg = v < 0;
+  v = Math.abs(v);
+  var s = String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return (neg ? '-' : '') + s;
+}
+
+function dvReadInputs() {
+  return {
+    rate:       document.getElementById('dvRate').value,
+    salePrice:  document.getElementById('dvSalePrice').value,
+    freightJpy: document.getElementById('dvFreightJpy').value,
+    peakJpy:    document.getElementById('dvPeakJpy').value,
+    fuelJpy:    document.getElementById('dvFuelJpy').value
+  };
+}
+
+/** 入力値をstate.dvへ反映する。appliedフラグはここでは触らない
+ *  （dvRecalc()側で必要な時だけ明示的に落とす）。 */
+function dvSyncState(inputs, calc) {
+  if (!state.dv) state.dv = { applied: false };
+  state.dv.rate       = inputs.rate;
+  state.dv.salePrice  = inputs.salePrice;
+  state.dv.freightJpy = inputs.freightJpy;
+  state.dv.peakJpy    = inputs.peakJpy;
+  state.dv.fuelJpy    = inputs.fuelJpy;
+  if (calc) {
+    state.dv.shipJpy = calc.shipJpy;
+    state.dv.shipUsd = calc.shipUsd;
+    state.dv.declared = calc.declared;
+  } else {
+    state.dv.shipJpy = null;
+    state.dv.shipUsd = null;
+    state.dv.declared = null;
+  }
+}
+
+/** 入力値から再計算し、#dvResultと#dvApplyの有効/無効を更新する。
+ *  resetApplied を false で呼ぶと「反映済み」フラグを落とさない
+ *  （showResult()/restoreProgress()経由の再描画で使う）。それ以外
+ *  （ユーザーの入力イベント）では常に反映済みフラグを落とす
+ *  （Basis行と実値がズレるのを防ぐため）。 */
+function dvRecalc(resetApplied) {
+  var resultEl = document.getElementById('dvResult');
+  var applyBtn = document.getElementById('dvApply');
+  if (!resultEl || !applyBtn) return;
+
+  if (resetApplied !== false && state.dv && state.dv.applied) {
+    state.dv.applied = false;
+    var applyMsgReset = document.getElementById('dvApplyMsg');
+    if (applyMsgReset) applyMsgReset.textContent = '';
+  }
+
+  var inputs = dvReadInputs();
+
+  if (inputs.salePrice === '') {
+    resultEl.className = 'dv-result dv-result-error';
+    resultEl.textContent = '実際の販売価格（USD）を入力してください。';
+    applyBtn.disabled = true;
+    dvSyncState(inputs, null);
+    return;
+  }
+
+  var shipJpy = sumShippingJpy(inputs.freightJpy, inputs.peakJpy, inputs.fuelJpy);
+  if (isNaN(shipJpy)) {
+    resultEl.className = 'dv-result dv-result-error';
+    resultEl.textContent = '送料の内訳に負の値は入力できません。';
+    applyBtn.disabled = true;
+    dvSyncState(inputs, null);
+    return;
+  }
+
+  var dv = computeDeclaredValue(inputs.salePrice, shipJpy, inputs.rate);
+
+  if (!dv.ok) {
+    var msgMap = {
+      invalid_rate:       '為替レートが正しくありません（0より大きい数値を入力してください）。',
+      invalid_price:      '販売価格が正しくありません。',
+      invalid_ship:        '送料の内訳（円）を入力してください（3欄の合計が0円です）。',
+      ship_exceeds_price: '送料（USD換算）が販売価格を超えています。金額を見直してください。'
+    };
+    resultEl.className = 'dv-result dv-result-error';
+    resultEl.textContent = msgMap[dv.reason] || '入力内容を確認してください。';
+    applyBtn.disabled = true;
+    dvSyncState(inputs, null);
+    return;
+  }
+
+  resultEl.className = 'dv-result dv-result-ok';
+  resultEl.textContent =
+    '送料合計 ' + dvFormatJpy(shipJpy) + ' 円 = ' + dv.shipUsd.toFixed(2) + ' USD / ' +
+    '商品代金（申告価格）= ' + dv.declared.toFixed(2) + ' USD';
+  applyBtn.disabled = false;
+
+  dvSyncState(inputs, { shipJpy: shipJpy, shipUsd: dv.shipUsd, declared: dv.declared });
+}
+
+/** 結果画面を開いた時（新規／保存復元とも）にstate.dvの内容をDOMへ書き戻す。 */
+function restoreDvUi() {
+  var rateEl = document.getElementById('dvRate');
+  if (!rateEl) return; // 念のためガード（要素未定義な旧HTML等）
+
+  var dv = state.dv;
+  rateEl.value = (dv && dv.rate !== null && dv.rate !== undefined) ? dv.rate : '';
+  document.getElementById('dvSalePrice').value  = (dv && dv.salePrice  !== null && dv.salePrice  !== undefined) ? dv.salePrice  : '';
+  document.getElementById('dvFreightJpy').value = (dv && dv.freightJpy !== null && dv.freightJpy !== undefined) ? dv.freightJpy : '';
+  document.getElementById('dvPeakJpy').value    = (dv && dv.peakJpy    !== null && dv.peakJpy    !== undefined) ? dv.peakJpy    : '';
+  document.getElementById('dvFuelJpy').value    = (dv && dv.fuelJpy    !== null && dv.fuelJpy    !== undefined) ? dv.fuelJpy    : '';
+
+  var infoEl = document.getElementById('dvRateInfo');
+  if (infoEl) {
+    if (dv && dv.rateSource === 'ECB' && dv.rateDate) {
+      infoEl.textContent = '1 USD = ' + Number(dv.rate).toFixed(2) + ' 円（欧州中央銀行 参考レート ' +
+        dv.rateDate + '）。土日祝は直前営業日のレートが表示されます。';
+      infoEl.style.color = '#666';
+    } else if (dv && dv.rateSource === 'manual') {
+      infoEl.textContent = '手入力のレートを使用します。';
+      infoEl.style.color = '#666';
+    } else {
+      infoEl.textContent = '';
+    }
+  }
+
+  var applyMsg = document.getElementById('dvApplyMsg');
+  if (applyMsg) applyMsg.textContent = (dv && dv.applied) ? '反映済みです。' : '';
+
+  dvRecalc(false);
+}
+
+/** 欧州中央銀行の参考レート（frankfurter.dev）を取得する。10秒タイムアウト。
+ *  cb(err, { rate, date }) */
+function fetchEcbRateJpy(cb) {
+  var hasAbort = (typeof AbortController !== 'undefined');
+  var controller = hasAbort ? new AbortController() : null;
+  var timeoutId = null;
+  if (controller) {
+    timeoutId = setTimeout(function() { controller.abort(); }, 10000);
+  }
+  var opts = controller ? { signal: controller.signal } : {};
+
+  fetch('https://api.frankfurter.dev/v1/latest?base=USD&symbols=JPY', opts)
+    .then(function(r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    })
+    .then(function(data) {
+      if (timeoutId) clearTimeout(timeoutId);
+      var rate = data && data.rates && data.rates.JPY;
+      var date = data && data.date;
+      if (!isFinite(Number(rate)) || Number(rate) <= 0 || !date) {
+        throw new Error('為替レートの取得結果が不正でした');
+      }
+      cb(null, { rate: Number(rate), date: date });
+    })
+    .catch(function(e) {
+      if (timeoutId) clearTimeout(timeoutId);
+      var isAbort = e && (e.name === 'AbortError');
+      var msg = isAbort
+        ? 'タイムアウトしました（10秒）。手入力してください。'
+        : ('為替レートの取得に失敗しました: ' + (e && e.message ? e.message : e) + '。手入力してください。');
+      cb(new Error(msg), null);
+    });
 }
 
 // 与えられたコードが flows に登録済みの直接コード葉なら、そのテンプレを返す（未登録なら汎用）
@@ -2120,6 +2376,16 @@ function confirmDone() {
   state.company.nameTitle = document.getElementById('cf_nameTitle').value;
   state.company.email     = document.getElementById('cf_email').value;
 
+  // 確認画面（Block 3）で申告価格欄を「反映」時と違う値に手修正した場合は、
+  // Basis行と実値がズレないよう反映済みフラグを落とす。
+  if (state.dv && state.dv.applied) {
+    var dvExpectedValue = (state.dv.declared !== null && state.dv.declared !== undefined)
+      ? state.dv.declared.toFixed(2) : null;
+    if (state.value !== dvExpectedValue || state.currency !== 'USD') {
+      state.dv.applied = false;
+    }
+  }
+
   state.confirmDone = true;
 
   // 印刷データを準備（ドットなしを保証）
@@ -2139,6 +2405,7 @@ function confirmDone() {
     company:  state.company.name,
     nameTitle: state.company.nameTitle,
     email:    state.company.email,
+    dv:       state.dv || null,
     generatedAt: new Date().toLocaleString('ja-JP')
   };
 
@@ -2214,6 +2481,9 @@ function renderWorksheet(tableEl, p) {
   row('Quantity',                   String(p.qty || 1), 'ws-label', 'ws-section-value');
   row('Declared Value',             p.value ? p.value + ' ' + (p.currency || 'USD') : '',
                                     'ws-label', 'ws-section-value');
+  if (p.dv && p.dv.applied) {
+    row('Basis', formatDeclaredValueNote(p.dv), 'ws-label', 'ws-section-value');
+  }
 
   headerRow('Shipper Information / 輸出者情報');
   row('Company Name',   p.company   || '', 'ws-label', 'ws-section-company');
@@ -2248,6 +2518,7 @@ function saveProgress() {
     qty:      state.qty,
     value:    state.value,
     currency: state.currency,
+    dv:       state.dv || null,
     // AIコード未検証フラグも保存する。showResult() は aiCodeUnverified が true の
     // 間も呼ばれる（結果画面自体は表示するため）ので、保存漏れがあると復元後に
     // 未検証コードがそのまま検証済み扱いで先へ進めてしまう。
@@ -2275,6 +2546,7 @@ function restoreProgress() {
       state.qty      = d.qty;
       state.value    = d.value;
       state.currency = d.currency;
+      state.dv       = d.dv || null;
       state.currentCategory = null;
 
       // 保存時点で未検証フラグが立っていた場合のフォールバック（検索インデックスの
@@ -2489,6 +2761,85 @@ window.addEventListener('load', function() {
   });
 
   document.getElementById('goToConfirmBtn').addEventListener('click', goToConfirm);
+
+  // ---- 申告価格の計算（販売価格 − 送料） ----
+  ['dvSalePrice', 'dvFreightJpy', 'dvPeakJpy', 'dvFuelJpy'].forEach(function(id) {
+    var el = document.getElementById(id);
+    if (el) el.addEventListener('input', function() { dvRecalc(); });
+  });
+
+  document.getElementById('dvRate').addEventListener('input', function() {
+    if (!state.dv) state.dv = { applied: false };
+    state.dv.rateSource = 'manual';
+    state.dv.rateDate = '';
+    var infoEl = document.getElementById('dvRateInfo');
+    if (infoEl) {
+      infoEl.textContent = '手入力のレートを使用します。';
+      infoEl.style.color = '#666';
+    }
+    dvRecalc();
+  });
+
+  document.getElementById('dvFetchRate').addEventListener('click', function() {
+    var btn = this;
+    var infoEl = document.getElementById('dvRateInfo');
+    var originalLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '取得中...';
+    fetchEcbRateJpy(function(err, result) {
+      btn.disabled = false;
+      btn.textContent = originalLabel;
+      if (err) {
+        if (infoEl) {
+          infoEl.textContent = err.message;
+          infoEl.style.color = '#b71c1c';
+        }
+        return;
+      }
+      document.getElementById('dvRate').value = result.rate;
+      if (!state.dv) state.dv = { applied: false };
+      state.dv.rateSource = 'ECB';
+      state.dv.rateDate = result.date;
+      if (infoEl) {
+        infoEl.textContent = '1 USD = ' + result.rate.toFixed(2) + ' 円（欧州中央銀行 参考レート ' +
+          result.date + '）。土日祝は直前営業日のレートが表示されます。';
+        infoEl.style.color = '#666';
+      }
+      dvRecalc();
+    });
+  });
+
+  document.getElementById('dvApply').addEventListener('click', function() {
+    if (!state.dv || state.dv.declared === null || state.dv.declared === undefined) return;
+    if (document.getElementById('dvApply').disabled) return;
+    document.getElementById('inputValue').value = state.dv.declared.toFixed(2);
+    document.getElementById('inputCurrency').value = 'USD';
+    state.value = document.getElementById('inputValue').value;
+    state.currency = 'USD';
+    state.dv.applied = true;
+    var applyMsg = document.getElementById('dvApplyMsg');
+    if (applyMsg) {
+      applyMsg.textContent = '申告価格欄に反映しました（' + state.dv.declared.toFixed(2) + ' USD）。';
+      applyMsg.style.color = '#1b5e20';
+    }
+  });
+
+  // 申告価格欄を直接手で書き換えた場合は「反映済み」を解除する
+  // （印刷のBasis行と実値がズレるのを防ぐため）。
+  document.getElementById('inputValue').addEventListener('input', function() {
+    if (state.dv && state.dv.applied) {
+      state.dv.applied = false;
+      var applyMsg = document.getElementById('dvApplyMsg');
+      if (applyMsg) applyMsg.textContent = '';
+    }
+  });
+  document.getElementById('inputCurrency').addEventListener('change', function() {
+    if (state.dv && state.dv.applied) {
+      state.dv.applied = false;
+      var applyMsg = document.getElementById('dvApplyMsg');
+      if (applyMsg) applyMsg.textContent = '';
+    }
+  });
 
   // ---- 確認ウィザード ----
   document.getElementById('backFromConfirm').addEventListener('click', function() {
