@@ -64,6 +64,11 @@ var state = {
   //   freightJpy, peakJpy, fuelJpy, shipJpy, shipUsd, declared, applied }
   dv: null,
 
+  // 発送画面・販売履歴からの商品選択（v1.9.0）で、一覧の「商品ページを開く」
+  // リンクをクリックした時にその候補のsalePriceを一時的に控えておく場所。
+  // 「開いたページをAI分析」実行時に消費してnullへ戻す（保存/復元の対象外）。
+  orderPickSalePrice: null,
+
   // 確認ウィザード
   confirmBlock: 1,
   confirmDone: false,
@@ -100,7 +105,7 @@ function showSection(id) {
                   'sectionResult', 'sectionConfirm', 'sectionPrint',
                   'sectionCpscWiz', 'sectionCpscResult', 'sectionTsca',
                   'watch_sectionInput', 'watch_sectionWizard', 'watch_sectionPrint',
-                  'sectionFedex', 'sectionGnr', 'sectionFormChoice'];
+                  'sectionFedex', 'sectionGnr', 'sectionFormChoice', 'orderPickSection'];
   sections.forEach(function(sid) {
     var el = document.getElementById(sid);
     if (el) el.style.display = (sid === id) ? '' : 'none';
@@ -583,6 +588,165 @@ function watchWorksheetCode(movement, preciousCase) {
 
 function escapeHtml(str) {
   return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+// -------------------------------------------------------
+// 発送画面・販売履歴からの商品選択（v1.9.0）— DOM非依存の純粋関数
+// これらはCPaSS発送画面（cpass.ebay.com）・eBay Seller Hub販売履歴の両方の
+// レイアウトを想定した「番号／タイトル／価格」抽出の部品。test_order_pick.js で
+// 個別にユニットテストする。実際にタブへ注入して使うのは、このロジックを
+// 完全に複製した orderPickPageExtractFunc()（下記、chrome.scripting.executeScript
+// 用）である。chrome.scripting.executeScriptのfuncはクロージャを持ち越せない
+// （実行先で完全に独立した関数として評価される）ため、ここの関数をそのまま
+// 対象タブへ渡すことはできない（fedexPageExtractFunc()と同じ制約・同じ理由）。
+// 【保守メモ】ここの関数を変更した場合は orderPickPageExtractFunc() 内の
+// 同名ロジックも必ず同じ内容に更新すること。
+// -------------------------------------------------------
+
+/** href文字列から /itm/ の後ろの商品番号（9〜15桁）を取り出す。
+ *  見つからなければnull。 */
+function parseItemIdFromHref(href) {
+  if (typeof href !== 'string' || !href) return null;
+  var m = /\/itm\/(\d{9,15})/.exec(href);
+  return m ? m[1] : null;
+}
+
+/** テキスト中から商品番号を拾う。対応パターン:
+ *  - 括弧付き12桁 "(398366096165)"（CPaSS発送画面の一覧・詳細モーダル）
+ *  - ラベル付き "Item ID: 137607673436"（eBay Seller Hub 注文詳細、コロンなし・
+ *    全角コロンも許容。2026-09-21仕様追加）
+ *  出現順（index昇順）で返す。同じ番号が複数箇所に出現すれば複数件返る
+ *  （重複排除は呼び出し側で dedupeCandidates() を使って行う）。 */
+function parseItemIdsFromText(text) {
+  var found = [];
+  if (typeof text !== 'string' || !text) return found;
+  var reParen = /\((\d{12})\)/g;
+  var reLabel = /Item ID[:：]?\s*(\d{12})/gi;
+  var m;
+  while ((m = reParen.exec(text)) !== null) {
+    found.push({ itemId: m[1], index: m.index });
+  }
+  while ((m = reLabel.exec(text)) !== null) {
+    found.push({ itemId: m[1], index: m.index });
+  }
+  found.sort(function(a, b) { return a.index - b.index; });
+  return found;
+}
+
+/** テキストから最初のUSD金額を拾う。「80.00 USD」形式（CPaSS発送画面）に加え、
+ *  「$35.89」のような"USD"表記のないドル記号形式（eBay Seller Hub、
+ *  2026-09-21仕様追加）にも対応する。カンマ区切り（例: 1,234.50）も許容する。
+ *  見つからなければnull。 */
+function parseUsdPrice(text) {
+  if (typeof text !== 'string' || !text) return null;
+  var re = /(\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*USD|\$\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)/;
+  var m = re.exec(text);
+  if (!m) return null;
+  var raw = m[1] || m[2];
+  var num = parseFloat(String(raw).replace(/,/g, ''));
+  return isNaN(num) ? null : num;
+}
+
+/** 商品番号（itemId）で重複排除する。番号順ではなく出現順（配列の並び順）を
+ *  維持したまま、最初に現れた1件だけを残す。呼び出し側でソース1（href由来）の
+ *  候補を先に積んでおけば、この関数がそのままソース1優先の重複排除になる。 */
+function dedupeCandidates(candidates) {
+  var seen = {};
+  var out = [];
+  (candidates || []).forEach(function(c) {
+    if (!c || !c.itemId) return;
+    if (seen[c.itemId]) return;
+    seen[c.itemId] = true;
+    out.push(c);
+  });
+  return out;
+}
+
+/** 開始要素から祖先を数段（最大depth）辿りながら、直前の兄弟要素または自分自身の
+ *  テキスト（商品番号のパターン部分は除去）で最初に見つかった8文字以上の
+ *  非空テキストをタイトル候補として返す。見つからなければ空文字。 */
+function findNearbyTitle(startEl, maxDepth) {
+  var el = startEl;
+  var depth = maxDepth || 5;
+  for (var i = 0; el && i < depth; i++) {
+    var sib = el.previousElementSibling;
+    while (sib) {
+      var t = (sib.textContent || '').trim();
+      if (t.length >= 8) return t.substring(0, 200);
+      sib = sib.previousElementSibling;
+    }
+    var own = (el.textContent || '').trim()
+      .replace(/\(\d{12}\)/g, '')
+      .replace(/Item ID[:：]?\s*\d{12}/gi, '')
+      .trim();
+    if (own.length >= 8) return own.substring(0, 200);
+    el = el.parentElement;
+  }
+  return '';
+}
+
+/** 開始要素から祖先を数段（最大depth）辿りながら、最初に見つかったUSD金額を返す。
+ *  見つからなければnull。 */
+function findNearbyUsdPrice(startEl, maxDepth) {
+  var el = startEl;
+  var depth = maxDepth || 6;
+  for (var i = 0; el && i < depth; i++) {
+    var price = parseUsdPrice(el.textContent || '');
+    if (price !== null) return price;
+    el = el.parentElement;
+  }
+  return null;
+}
+
+/** ページDOM（doc、document互換オブジェクト）から注文候補（商品番号・タイトル・
+ *  価格）を抽出する。テスト可能な形で定義しているが、実際にタブへ注入して使う
+ *  のはこのロジックを完全に複製した orderPickPageExtractFunc()（chrome.scripting.
+ *  executeScript用）である（このファイル冒頭の説明コメント参照）。
+ *  最大50件まで返す。 */
+function extractOrderItemsFromDom(doc) {
+  var MAX_CANDIDATES = 50;
+  var raw = [];
+
+  // ソース1: a[href*="/itm/"]
+  var anchors = doc.querySelectorAll('a[href*="/itm/"]');
+  for (var i = 0; i < anchors.length; i++) {
+    var a = anchors[i];
+    var href = (a.getAttribute && a.getAttribute('href')) || a.href || '';
+    var itemId = parseItemIdFromHref(href);
+    if (!itemId) continue;
+    raw.push({
+      itemId: itemId,
+      title: (a.textContent || '').trim().substring(0, 200),
+      salePrice: findNearbyUsdPrice(a)
+    });
+  }
+
+  // ソース2: テキスト中の番号パターン（括弧12桁 / "Item ID:" ラベル）
+  if (doc.createTreeWalker) {
+    var root = doc.body || doc;
+    var walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
+    var node;
+    while ((node = walker.nextNode())) {
+      var ids = parseItemIdsFromText(node.nodeValue || '');
+      if (!ids.length) continue;
+      var el = node.parentElement || node.parentNode;
+      for (var j = 0; j < ids.length; j++) {
+        raw.push({
+          itemId: ids[j].itemId,
+          title: findNearbyTitle(el),
+          salePrice: findNearbyUsdPrice(el)
+        });
+      }
+    }
+  }
+
+  return dedupeCandidates(raw).slice(0, MAX_CANDIDATES).map(function(c) {
+    return {
+      itemId: c.itemId,
+      title: c.title || '',
+      salePrice: (c.salePrice === undefined) ? null : c.salePrice
+    };
+  });
 }
 
 /** AI応答のタイトル/説明文を受け取る全箇所（HS分析のタイトル、TSCA/GNR/FedExの
@@ -2909,6 +3073,14 @@ window.addEventListener('load', function() {
     openFormChoice('ai');
   });
 
+  // ---- 発送画面・販売履歴からの商品選択（v1.9.0） ----
+  document.getElementById('orderPickHomeBtn').addEventListener('click', showOrderPickSection);
+  document.getElementById('orderPickRefreshBtn').addEventListener('click', loadOrderPickCandidates);
+  document.getElementById('orderPickAnalyzeOpenedBtn').addEventListener('click', runOrderPickAnalyzeOpenedTab);
+  document.getElementById('orderPickBackBtn').addEventListener('click', function() {
+    showSection('sectionHome');
+  });
+
   // 初期表示
   showSection('sectionHome');
 });
@@ -2943,19 +3115,308 @@ function startAiFlow() {
       btn.disabled = false;
       return;
     }
-    callOpenAI(pageInfo, function(err, aiData) {
-      if (err || !aiData) {
-        btn.disabled = false;
-        showMessage(msg, 'error', 'AI呼び出しに失敗しました: ' + (err ? err.message : '不明なエラー'));
-        return;
+    startAiFlowWithPageInfo(pageInfo);
+  });
+}
+
+/** startAiFlow()のgetPageInfo()成功後の処理を分離したもの（v1.9.0）。pageInfoの
+ *  取得元がアクティブタブ（getPageInfo()）でも、発送画面・販売履歴からの経路で
+ *  ユーザー自身が別タブで開いた商品ページ（同じくgetPageInfo()で読む。
+ *  runOrderPickAnalyzeOpenedTab()参照）でも、以降のAI分析処理は完全に共通なので
+ *  この関数にまとめている。
+ *
+ *  opts（省略可。省略時はホーム画面「AIでHSコードを分析する」からの経路＝
+ *  従来のstartAiFlow()と完全に同じ挙動）:
+ *    - msgEl: 進捗・エラーメッセージを表示する要素。省略時は #aiAnalyzeMsg。
+ *    - btnEl: 失敗時にdisabledを解除するボタン要素。省略時は #aiAnalyzeBtn。
+ *      成功時はここでは有効化しない（showResultFromAi()内のfinishAiFlow()が
+ *      担当。従来どおり）。
+ *    - onDone: callOpenAI()の成功・失敗いずれの終了時にも呼ばれるコールバック。
+ *  2026-09-21レビュー対応: orderPickSection経由（当時のrunOrderPickAiFlow()。
+ *  現在のrunOrderPickAnalyzeOpenedTab()）でcallOpenAI()が失敗した時、エラーが
+ *  非表示のsectionHome内#aiAnalyzeMsgに書かれてしまい、orderPickSection側の
+ *  表示・ボタンが固まる不具合を修正するためopts引数を追加した。opts自体を
+ *  渡さない呼び出し（startAiFlow()）ではmsg/btnとも従来どおり#aiAnalyzeMsg・
+ *  #aiAnalyzeBtnにフォールバックする。 */
+function startAiFlowWithPageInfo(pageInfo, opts) {
+  var useDefaults = !opts;
+  opts = opts || {};
+  var msg = opts.msgEl || (useDefaults ? document.getElementById('aiAnalyzeMsg') : null);
+  var btn = opts.btnEl || (useDefaults ? document.getElementById('aiAnalyzeBtn') : null);
+
+  callOpenAI(pageInfo, function(err, aiData) {
+    if (err || !aiData) {
+      if (btn) btn.disabled = false;
+      if (msg) showMessage(msg, 'error', 'AI呼び出しに失敗しました: ' + (err ? err.message : '不明なエラー'));
+      if (opts.onDone) opts.onDone();
+      return;
+    }
+    if (msg) msg.style.display = 'none';
+    // ボタンはここでは有効化しない。showResultFromAi() は、コードが公式データに
+    // 無かった場合に公式候補からの再選定（2回目のAI呼び出し）を行うことがあり、
+    // その一連の処理が終わるまで（内部の finishAiFlow()）無効のままにする。
+    if (opts.onDone) opts.onDone();
+    showResultFromAi(aiData, pageInfo);
+  });
+}
+
+// -------------------------------------------------------
+// 発送画面・販売履歴からの商品選択（v1.9.0）— 画面制御
+// -------------------------------------------------------
+
+/** ホームの「発送画面の注文から選ぶ」ボタンから呼ばれる。orderPickSectionを
+ *  表示し、候補一覧を読み込む。 */
+function showOrderPickSection() {
+  showSection('orderPickSection');
+  loadOrderPickCandidates();
+}
+
+/** アクティブタブから候補を取得し直して一覧を再描画する（初回表示・「更新」
+ *  ボタン共通）。 */
+function loadOrderPickCandidates() {
+  var listEl = document.getElementById('orderPickList');
+  var msgEl = document.getElementById('orderPickMsg');
+  if (!listEl || !msgEl) return;
+
+  listEl.innerHTML = '';
+  showMessage(msgEl, 'info', '読み込み中…');
+
+  getOrderCandidates(function(candidates, errReason) {
+    if (!candidates) {
+      showMessage(msgEl, 'error', errReason || '候補を取得できませんでした');
+      return;
+    }
+    msgEl.style.display = 'none';
+    renderOrderPickList(candidates);
+  });
+}
+
+/** 候補一覧を描画する。2026-09-21設計変更（方針B）: 商品ページは拡張が自動で
+ *  開かず、通常の <a target="_blank"> リンク（ユーザー自身のクリックによる
+ *  通常のページ遷移）として表示する。eBay利用規約第3条
+ *  「automated means to access our Services for any purpose」に触れる恐れの
+ *  ある自動アクセス（chrome.tabs.createでの自動オープン等）を避けるため。
+ *  タイトル等はサイトから拾った任意のテキストのため、innerHTMLは使わず
+ *  createElement/textContentのみでDOMを組み立てる（HTMLインジェクション対策）。
+ *  hrefに入れる商品番号は\d{9,15}であることをここでも検証する
+ *  （parseItemIdFromHref()/parseItemIdsFromText()はこの形式でしか一致しないが、
+ *  念のための二重チェック）。 */
+function renderOrderPickList(candidates) {
+  var listEl = document.getElementById('orderPickList');
+  if (!listEl) return;
+  listEl.innerHTML = '';
+
+  candidates.forEach(function(c) {
+    var row = document.createElement('div');
+    row.className = 'order-pick-row';
+
+    var info = document.createElement('div');
+    info.className = 'order-pick-info';
+
+    var titleEl = document.createElement('div');
+    titleEl.className = 'order-pick-title';
+    titleEl.textContent = c.title || '(タイトル不明)';
+
+    var subEl = document.createElement('div');
+    subEl.className = 'order-pick-sub';
+    var priceText = (c.salePrice !== null && c.salePrice !== undefined) ? (c.salePrice.toFixed(2) + ' USD') : '';
+    subEl.textContent = '(' + c.itemId + ')' + (priceText ? ' ・ ' + priceText : '');
+
+    info.appendChild(titleEl);
+    info.appendChild(subEl);
+
+    var link = document.createElement('a');
+    link.className = 'btn btn-ghost btn-xs order-pick-open-link';
+    var validId = /^\d{9,15}$/.test(String(c.itemId || ''));
+    if (validId) {
+      link.href = 'https://www.ebay.com/itm/' + c.itemId;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = '商品ページを開く';
+      link.addEventListener('click', function() {
+        state.orderPickSalePrice = (c.salePrice !== null && c.salePrice !== undefined) ? c.salePrice : null;
+        showMessage(document.getElementById('orderPickMsg'), 'info',
+          '商品ページを新しいタブで開きました。ページが表示されたら、そのタブを開いたまま下の「開いたページをAI分析」を押してください。');
+      });
+    } else {
+      // 番号が想定外の形式だった場合はリンクにしない（安全側に倒す）。
+      link.textContent = '(商品番号が不正です)';
+    }
+
+    row.appendChild(info);
+    row.appendChild(link);
+    listEl.appendChild(row);
+  });
+}
+
+/** 「開いたページをAI分析」ボタン＋「更新」ボタンをまとめて有効/無効にする
+ *  （読み取り中に二重クリックされるのを防ぐ）。一覧の各行は通常の<a>リンクなので
+ *  対象に含めない（クリックしても新しいタブを開くだけで拡張の処理は伴わないため、
+ *  連打されても害がない）。 */
+function setOrderPickButtonsDisabled(disabled) {
+  var analyzeBtn = document.getElementById('orderPickAnalyzeOpenedBtn');
+  if (analyzeBtn) analyzeBtn.disabled = disabled;
+  var refreshBtn = document.getElementById('orderPickRefreshBtn');
+  if (refreshBtn) refreshBtn.disabled = disabled;
+}
+
+/** orderPickSectionの「開いたページをAI分析」ボタンから呼ばれる。
+ *  2026-09-21設計変更（方針B）: eBayの商品ページを拡張が自動で開いて読みに行く
+ *  方式（旧fetchItemPageInfo()。chrome.tabs.createで裏タブを自動オープンして
+ *  いた）は、eBay利用規約第3条「automated means to access our Services for
+ *  any purpose」に触れる恐れがあり、getFedexPageInfoFromUrl()のeBay自動アクセス
+ *  禁止（v1.6.0からの絶対要件）とも矛盾するため全面的に廃止した。
+ *  一覧の「商品ページを開く」リンク（renderOrderPickList()）はユーザー自身の
+ *  クリックによる通常のページ遷移であり、拡張は一切関与しない。このボタンは、
+ *  そうしてユーザーが別タブで開いた商品ページを、既存の「AIでHSコードを分析
+ *  する」（startAiFlow）と全く同じ経路＝getPageInfo()（アクティブタブを読む
+ *  だけ。chrome.tabs.createは使わない）で読み取り、startAiFlowWithPageInfo()に
+ *  渡すだけである。読み取ったページがeBayの商品ページでなければ中止する。 */
+function runOrderPickAnalyzeOpenedTab() {
+  var msgEl = document.getElementById('orderPickMsg');
+  if (!state.openaiKey) {
+    showMessage(msgEl, 'error', 'APIキーが未設定です。設定画面で OpenAI APIキーを入力してください。');
+    return;
+  }
+
+  setOrderPickButtonsDisabled(true);
+  showMessage(msgEl, 'info', '開いているページを読み取り中…');
+
+  getPageInfo(function(pageInfo, errReason) {
+    if (!pageInfo) {
+      setOrderPickButtonsDisabled(false);
+      showMessage(msgEl, 'error', (errReason || 'ページ情報を取得できませんでした') + '。商品ページを開いてから試してください。');
+      return;
+    }
+
+    var host = pageInfo.host || '';
+    var url = pageInfo.url || '';
+    if (host.indexOf('ebay.com') === -1 || url.indexOf('/itm/') === -1) {
+      setOrderPickButtonsDisabled(false);
+      showMessage(msgEl, 'error', '商品ページのタブを表示してから押してください');
+      return;
+    }
+
+    // 「商品ページを開く」リンクをクリックした時に控えたsalePriceを消費する
+    // （state.dv.salePriceが未設定の時だけセット。一度使ったらクリアし、
+    // 別の商品を分析した時に古い値が誤って使われないようにする）。
+    var salePrice = state.orderPickSalePrice;
+    state.orderPickSalePrice = null;
+    if (salePrice !== null && salePrice !== undefined) {
+      if (!state.dv) state.dv = { applied: false };
+      if (state.dv.salePrice === null || state.dv.salePrice === undefined || state.dv.salePrice === '') {
+        state.dv.salePrice = salePrice;
       }
-      msg.style.display = 'none';
-      // ボタンはここでは有効化しない。showResultFromAi() は、コードが公式データに
-      // 無かった場合に公式候補からの再選定（2回目のAI呼び出し）を行うことがあり、
-      // その一連の処理が終わるまで（内部の finishAiFlow()）無効のままにする。
-      showResultFromAi(aiData, pageInfo);
+    }
+
+    showMessage(msgEl, 'info', 'AI分析中…');
+    startAiFlowWithPageInfo(pageInfo, {
+      msgEl: msgEl,
+      onDone: function() { setOrderPickButtonsDisabled(false); }
     });
   });
+}
+
+/** ページから商品情報（productName/brand/condition/description/category）を
+ *  抽出する自己完結な関数。chrome.scripting.executeScriptの`func`はクロージャを
+ *  持ち越せない（実行先で完全に独立した関数として評価される）ため、この関数は
+ *  外部の変数・関数を一切参照していない。
+ *  v1.9.0でgetPageInfo()の内側の無名関数から独立した名前付き関数として切り出した
+ *  （挙動は変更していない）。使うのはgetPageInfo()のみ（＝常にアクティブタブに
+ *  対して実行される）。2026-09-21設計変更（方針B）: 発送画面・販売履歴からの
+ *  経路でも、ユーザー自身が別タブで開いた商品ページを「開いたページをAI分析」
+ *  ボタン経由でこのgetPageInfo()＝この関数でそのまま読む（runOrderPick
+ *  AnalyzeOpenedTab()参照）。裏タブを拡張が自動で開いて読む方式（旧
+ *  fetchItemPageInfo()）は、eBay利用規約の自動アクセス禁止に触れる恐れがある
+ *  ため廃止し、この関数を裏タブに対して実行することはなくなった。 */
+function pageInfoExtractFunc() {
+  var url = location.href;
+  var host = location.hostname;
+
+  function getText(selectors) {
+    for (var i = 0; i < selectors.length; i++) {
+      var el = document.querySelector(selectors[i]);
+      if (el && el.textContent.trim()) return el.textContent.trim().substring(0, 400);
+    }
+    return '';
+  }
+  function getMeta(names) {
+    for (var i = 0; i < names.length; i++) {
+      var el = document.querySelector('meta[property="' + names[i] + '"],meta[name="' + names[i] + '"]');
+      if (el && el.getAttribute('content')) return el.getAttribute('content');
+    }
+    return '';
+  }
+
+  // JSON-LD Product schema
+  var jsonldProduct = null;
+  var scripts = document.querySelectorAll('script[type="application/ld+json"]');
+  for (var si = 0; si < scripts.length; si++) {
+    try {
+      var d = JSON.parse(scripts[si].textContent);
+      var items = d['@graph'] ? d['@graph'] : (Array.isArray(d) ? d : [d]);
+      for (var ii = 0; ii < items.length; ii++) {
+        if (items[ii]['@type'] === 'Product') { jsonldProduct = items[ii]; break; }
+      }
+      if (jsonldProduct) break;
+    } catch(e) {}
+  }
+
+  var productName = '';
+  var brand = '';
+  var condition = '';
+  var description = '';
+  var category = '';
+
+  // --- サイト別抽出 ---
+  // Mercari Japan
+  if (host.includes('mercari.com')) {
+    productName = getText(['h1[class*="name"]','h1[data-testid="name"]','h1','p[data-testid="product-name"]']);
+    description = getText(['[data-testid="description"]','p[class*="description"]','[class*="ItemDescription"]']).substring(0,300);
+    condition   = getText(['[data-testid="condition"]','[class*="condition"]','span[class*="status"]']);
+    category    = getText(['[data-testid="breadcrumb"]','nav[aria-label="breadcrumb"]','.breadcrumb']).substring(0,100);
+    brand       = getText(['[data-testid="brand"]','[class*="brand"]']);
+  }
+  // Yahoo Auctions Japan
+  else if (host.includes('auctions.yahoo.co.jp') || host.includes('buyee.jp')) {
+    productName = getText(['h1[class*="Product__title"]','.Product__title','h1']);
+    description = getText(['.ProductExplanation__itemDescription','.ProductDetail__description','[class*="description"]']).substring(0,300);
+    condition   = getText(['.ProductDetail__condition','[class*="condition"]']);
+  }
+  // Hard Off / Book Off
+  else if (host.includes('hardoff.co.jp') || host.includes('bookoff.co.jp')) {
+    productName = getText(['h1','.item-name','.product-name']);
+    description = getText(['.item-detail','.product-detail','.description']).substring(0,300);
+  }
+  // eBay
+  else if (host.includes('ebay.com')) {
+    productName = getText(['h1#itemTitle','h1[itemprop="name"]','h1']);
+    description = getText(['#viTabs_0_is','#itemDescriptionURL','[itemprop="description"]']).substring(0,300);
+    brand       = getText(['[itemprop="brand"]','[data-testid="x-item-specifics"] [class*="brand"]']);
+    condition   = getText(['#condText','[itemprop="itemCondition"]']);
+  }
+
+  // JSON-LDで補完
+  if (jsonldProduct) {
+    if (!productName) productName = jsonldProduct.name || '';
+    if (!brand && jsonldProduct.brand) brand = typeof jsonldProduct.brand === 'string' ? jsonldProduct.brand : (jsonldProduct.brand.name || '');
+    if (!description && jsonldProduct.description) description = String(jsonldProduct.description).substring(0,300);
+    if (!condition && jsonldProduct.itemCondition) condition = String(jsonldProduct.itemCondition).replace(/https?:\/\/schema\.org\//,'').replace('Condition','');
+  }
+
+  // 汎用フォールバック
+  if (!productName) productName = getText(['h1']) || getMeta(['og:title']) || document.title;
+  if (!description) description = getMeta(['og:description','description']).substring(0,300);
+
+  return {
+    url: url,
+    host: host,
+    productName: productName,
+    brand: brand,
+    condition: condition,
+    description: description,
+    category: category
+  };
 }
 
 function getPageInfo(cb) {
@@ -2967,95 +3428,7 @@ function getPageInfo(cb) {
     }
     chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      func: function() {
-        var url = location.href;
-        var host = location.hostname;
-
-        function getText(selectors) {
-          for (var i = 0; i < selectors.length; i++) {
-            var el = document.querySelector(selectors[i]);
-            if (el && el.textContent.trim()) return el.textContent.trim().substring(0, 400);
-          }
-          return '';
-        }
-        function getMeta(names) {
-          for (var i = 0; i < names.length; i++) {
-            var el = document.querySelector('meta[property="' + names[i] + '"],meta[name="' + names[i] + '"]');
-            if (el && el.getAttribute('content')) return el.getAttribute('content');
-          }
-          return '';
-        }
-
-        // JSON-LD Product schema
-        var jsonldProduct = null;
-        var scripts = document.querySelectorAll('script[type="application/ld+json"]');
-        for (var si = 0; si < scripts.length; si++) {
-          try {
-            var d = JSON.parse(scripts[si].textContent);
-            var items = d['@graph'] ? d['@graph'] : (Array.isArray(d) ? d : [d]);
-            for (var ii = 0; ii < items.length; ii++) {
-              if (items[ii]['@type'] === 'Product') { jsonldProduct = items[ii]; break; }
-            }
-            if (jsonldProduct) break;
-          } catch(e) {}
-        }
-
-        var productName = '';
-        var brand = '';
-        var condition = '';
-        var description = '';
-        var category = '';
-
-        // --- サイト別抽出 ---
-        // Mercari Japan
-        if (host.includes('mercari.com')) {
-          productName = getText(['h1[class*="name"]','h1[data-testid="name"]','h1','p[data-testid="product-name"]']);
-          description = getText(['[data-testid="description"]','p[class*="description"]','[class*="ItemDescription"]']).substring(0,300);
-          condition   = getText(['[data-testid="condition"]','[class*="condition"]','span[class*="status"]']);
-          category    = getText(['[data-testid="breadcrumb"]','nav[aria-label="breadcrumb"]','.breadcrumb']).substring(0,100);
-          brand       = getText(['[data-testid="brand"]','[class*="brand"]']);
-        }
-        // Yahoo Auctions Japan
-        else if (host.includes('auctions.yahoo.co.jp') || host.includes('buyee.jp')) {
-          productName = getText(['h1[class*="Product__title"]','.Product__title','h1']);
-          description = getText(['.ProductExplanation__itemDescription','.ProductDetail__description','[class*="description"]']).substring(0,300);
-          condition   = getText(['.ProductDetail__condition','[class*="condition"]']);
-        }
-        // Hard Off / Book Off
-        else if (host.includes('hardoff.co.jp') || host.includes('bookoff.co.jp')) {
-          productName = getText(['h1','.item-name','.product-name']);
-          description = getText(['.item-detail','.product-detail','.description']).substring(0,300);
-        }
-        // eBay
-        else if (host.includes('ebay.com')) {
-          productName = getText(['h1#itemTitle','h1[itemprop="name"]','h1']);
-          description = getText(['#viTabs_0_is','#itemDescriptionURL','[itemprop="description"]']).substring(0,300);
-          brand       = getText(['[itemprop="brand"]','[data-testid="x-item-specifics"] [class*="brand"]']);
-          condition   = getText(['#condText','[itemprop="itemCondition"]']);
-        }
-
-        // JSON-LDで補完
-        if (jsonldProduct) {
-          if (!productName) productName = jsonldProduct.name || '';
-          if (!brand && jsonldProduct.brand) brand = typeof jsonldProduct.brand === 'string' ? jsonldProduct.brand : (jsonldProduct.brand.name || '');
-          if (!description && jsonldProduct.description) description = String(jsonldProduct.description).substring(0,300);
-          if (!condition && jsonldProduct.itemCondition) condition = String(jsonldProduct.itemCondition).replace(/https?:\/\/schema\.org\//,'').replace('Condition','');
-        }
-
-        // 汎用フォールバック
-        if (!productName) productName = getText(['h1']) || getMeta(['og:title']) || document.title;
-        if (!description) description = getMeta(['og:description','description']).substring(0,300);
-
-        return {
-          url: url,
-          host: host,
-          productName: productName,
-          brand: brand,
-          condition: condition,
-          description: description,
-          category: category
-        };
-      }
+      func: pageInfoExtractFunc
     }, function(results) {
       if (chrome.runtime.lastError) {
         cb(null, chrome.runtime.lastError.message); return;
@@ -3065,6 +3438,165 @@ function getPageInfo(cb) {
       } else {
         cb(null, 'ページ情報を取得できませんでした');
       }
+    });
+  });
+}
+
+// -------------------------------------------------------
+// 発送画面・販売履歴からの商品選択（v1.9.0）
+// -------------------------------------------------------
+
+/** extractOrderItemsFromDom()・parseItemIdFromHref()・parseItemIdsFromText()・
+ *  parseUsdPrice()・dedupeCandidates()・findNearbyTitle()・findNearbyUsdPrice()と
+ *  完全に同じロジックを複製した、対象タブへ注入するための自己完結な関数
+ *  （chrome.scripting.executeScriptの`func`はクロージャを持ち越せないため、
+ *  panel.js上部で定義したテスト用の関数をそのまま渡すことはできない。
+ *  fedexPageExtractFunc()と同じ制約・同じ理由）。
+ *  【保守メモ】panel.js上部の対応する関数を変更した場合はここも必ず同じ内容に
+ *  更新すること。 */
+function orderPickPageExtractFunc() {
+  function parseItemIdFromHref(href) {
+    if (typeof href !== 'string' || !href) return null;
+    var m = /\/itm\/(\d{9,15})/.exec(href);
+    return m ? m[1] : null;
+  }
+
+  function parseItemIdsFromText(text) {
+    var found = [];
+    if (typeof text !== 'string' || !text) return found;
+    var reParen = /\((\d{12})\)/g;
+    var reLabel = /Item ID[:：]?\s*(\d{12})/gi;
+    var m;
+    while ((m = reParen.exec(text)) !== null) {
+      found.push({ itemId: m[1], index: m.index });
+    }
+    while ((m = reLabel.exec(text)) !== null) {
+      found.push({ itemId: m[1], index: m.index });
+    }
+    found.sort(function(a, b) { return a.index - b.index; });
+    return found;
+  }
+
+  function parseUsdPrice(text) {
+    if (typeof text !== 'string' || !text) return null;
+    var re = /(\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*USD|\$\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)/;
+    var m = re.exec(text);
+    if (!m) return null;
+    var raw = m[1] || m[2];
+    var num = parseFloat(String(raw).replace(/,/g, ''));
+    return isNaN(num) ? null : num;
+  }
+
+  function dedupeCandidates(candidates) {
+    var seen = {};
+    var out = [];
+    (candidates || []).forEach(function(c) {
+      if (!c || !c.itemId) return;
+      if (seen[c.itemId]) return;
+      seen[c.itemId] = true;
+      out.push(c);
+    });
+    return out;
+  }
+
+  function findNearbyTitle(startEl, maxDepth) {
+    var el = startEl;
+    var depth = maxDepth || 5;
+    for (var i = 0; el && i < depth; i++) {
+      var sib = el.previousElementSibling;
+      while (sib) {
+        var t = (sib.textContent || '').trim();
+        if (t.length >= 8) return t.substring(0, 200);
+        sib = sib.previousElementSibling;
+      }
+      var own = (el.textContent || '').trim()
+        .replace(/\(\d{12}\)/g, '')
+        .replace(/Item ID[:：]?\s*\d{12}/gi, '')
+        .trim();
+      if (own.length >= 8) return own.substring(0, 200);
+      el = el.parentElement;
+    }
+    return '';
+  }
+
+  function findNearbyUsdPrice(startEl, maxDepth) {
+    var el = startEl;
+    var depth = maxDepth || 6;
+    for (var i = 0; el && i < depth; i++) {
+      var price = parseUsdPrice(el.textContent || '');
+      if (price !== null) return price;
+      el = el.parentElement;
+    }
+    return null;
+  }
+
+  var MAX_CANDIDATES = 50;
+  var raw = [];
+
+  var anchors = document.querySelectorAll('a[href*="/itm/"]');
+  for (var i = 0; i < anchors.length; i++) {
+    var a = anchors[i];
+    var href = (a.getAttribute && a.getAttribute('href')) || a.href || '';
+    var itemId = parseItemIdFromHref(href);
+    if (!itemId) continue;
+    raw.push({
+      itemId: itemId,
+      title: (a.textContent || '').trim().substring(0, 200),
+      salePrice: findNearbyUsdPrice(a)
+    });
+  }
+
+  if (document.createTreeWalker) {
+    var root = document.body || document;
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
+    var node;
+    while ((node = walker.nextNode())) {
+      var ids = parseItemIdsFromText(node.nodeValue || '');
+      if (!ids.length) continue;
+      var el = node.parentElement || node.parentNode;
+      for (var j = 0; j < ids.length; j++) {
+        raw.push({
+          itemId: ids[j].itemId,
+          title: findNearbyTitle(el),
+          salePrice: findNearbyUsdPrice(el)
+        });
+      }
+    }
+  }
+
+  return dedupeCandidates(raw).slice(0, MAX_CANDIDATES).map(function(c) {
+    return {
+      itemId: c.itemId,
+      title: c.title || '',
+      salePrice: (c.salePrice === undefined) ? null : c.salePrice
+    };
+  });
+}
+
+/** アクティブタブ（CPaSS発送画面やeBay Seller Hub販売履歴を開いている想定）から
+ *  商品候補（商品番号・タイトル・価格）を抽出する。ホスト名でのサイト判定は
+ *  行わない（どのページでも候補が拾えれば動く。仕様どおり）。
+ *  cb(candidates, errReason) — candidatesは失敗時null。 */
+function getOrderCandidates(cb) {
+  chrome.tabs.query({ active: true, currentWindow: true }, function(tabs) {
+    if (!tabs || !tabs[0]) { cb(null, 'タブが見つかりません'); return; }
+    var tab = tabs[0];
+    if (!tab.url || tab.url.startsWith('chrome://') || tab.url.startsWith('chrome-extension://') || tab.url.startsWith('about:')) {
+      cb(null, '拡張機能や設定ページでは使えません。発送画面や販売履歴のページを開いてください'); return;
+    }
+    chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: orderPickPageExtractFunc
+    }, function(results) {
+      if (chrome.runtime.lastError) {
+        cb(null, chrome.runtime.lastError.message); return;
+      }
+      var list = (results && results[0] && results[0].result) || [];
+      if (!list.length) {
+        cb(null, 'この画面に商品番号が見つかりません');
+        return;
+      }
+      cb(list, null);
     });
   });
 }
