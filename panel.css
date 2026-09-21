@@ -566,6 +566,15 @@ select:focus {
   border: 1px solid #ef9a9a;
 }
 
+.dv-apply-row {
+  display: flex;
+  gap: 8px;
+}
+.dv-apply-row .btn {
+  width: auto;
+  flex: 1;
+}
+
 /* ===========================================
    印刷セクション
    =========================================== */

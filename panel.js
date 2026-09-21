@@ -1151,6 +1151,7 @@ function dvSyncState(inputs, calc) {
 function dvRecalc(resetApplied) {
   var resultEl = document.getElementById('dvResult');
   var applyBtn = document.getElementById('dvApply');
+  var copyBtn = document.getElementById('dvCopy');
   if (!resultEl || !applyBtn) return;
 
   if (resetApplied !== false && state.dv && state.dv.applied) {
@@ -1165,6 +1166,7 @@ function dvRecalc(resetApplied) {
     resultEl.className = 'dv-result dv-result-error';
     resultEl.textContent = '実際の販売価格（USD）を入力してください。';
     applyBtn.disabled = true;
+    if (copyBtn) copyBtn.disabled = true;
     dvSyncState(inputs, null);
     return;
   }
@@ -1174,6 +1176,7 @@ function dvRecalc(resetApplied) {
     resultEl.className = 'dv-result dv-result-error';
     resultEl.textContent = '送料の内訳に負の値は入力できません。';
     applyBtn.disabled = true;
+    if (copyBtn) copyBtn.disabled = true;
     dvSyncState(inputs, null);
     return;
   }
@@ -1190,6 +1193,7 @@ function dvRecalc(resetApplied) {
     resultEl.className = 'dv-result dv-result-error';
     resultEl.textContent = msgMap[dv.reason] || '入力内容を確認してください。';
     applyBtn.disabled = true;
+    if (copyBtn) copyBtn.disabled = true;
     dvSyncState(inputs, null);
     return;
   }
@@ -1199,8 +1203,60 @@ function dvRecalc(resetApplied) {
     '送料合計 ' + dvFormatJpy(shipJpy) + ' 円 = ' + dv.shipUsd.toFixed(2) + ' USD / ' +
     '商品代金（申告価格）= ' + dv.declared.toFixed(2) + ' USD';
   applyBtn.disabled = false;
+  if (copyBtn) copyBtn.disabled = false;
 
   dvSyncState(inputs, { shipJpy: shipJpy, shipUsd: dv.shipUsd, declared: dv.declared });
+}
+
+/** 「申告価格をコピー」ボタンの処理。state.dv.declaredを小数2桁の文字列
+ *  （通貨記号・USD表記なし、数字のみ）でクリップボードへコピーする。
+ *  navigator.clipboard.writeTextが使えない/失敗した場合は、非表示textarea＋
+ *  document.execCommand('copy')でフォールバックする。 */
+function dvCopyDeclaredValue() {
+  if (!state.dv || state.dv.declared === null || state.dv.declared === undefined) return;
+  var copyBtn = document.getElementById('dvCopy');
+  if (!copyBtn || copyBtn.disabled) return;
+
+  var text = state.dv.declared.toFixed(2);
+  var applyMsg = document.getElementById('dvApplyMsg');
+
+  function onCopySuccess() {
+    if (applyMsg) {
+      applyMsg.textContent = text + ' をコピーしました。CPaSSの(申告)単価に貼り付けてください。';
+      applyMsg.style.color = '#1b5e20';
+    }
+  }
+
+  function onCopyFailure() {
+    if (applyMsg) {
+      applyMsg.textContent = 'コピーできませんでした。';
+      applyMsg.style.color = '#b71c1c';
+    }
+  }
+
+  function fallbackCopy() {
+    try {
+      var textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.top = '-9999px';
+      textarea.style.left = '-9999px';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      var ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      if (ok) { onCopySuccess(); } else { onCopyFailure(); }
+    } catch (e) {
+      onCopyFailure();
+    }
+  }
+
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(onCopySuccess).catch(fallbackCopy);
+  } else {
+    fallbackCopy();
+  }
 }
 
 /** 結果画面を開いた時（新規／保存復元とも）にstate.dvの内容をDOMへ書き戻す。 */
@@ -2986,6 +3042,10 @@ window.addEventListener('load', function() {
       applyMsg.textContent = '申告価格欄に反映しました（' + state.dv.declared.toFixed(2) + ' USD）。';
       applyMsg.style.color = '#1b5e20';
     }
+  });
+
+  document.getElementById('dvCopy').addEventListener('click', function() {
+    dvCopyDeclaredValue();
   });
 
   // 申告価格欄を直接手で書き換えた場合は「反映済み」を解除する
