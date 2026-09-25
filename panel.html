@@ -1448,35 +1448,35 @@
       <div class="form-group">
         <label for="gnrDescription">Description</label>
         <textarea id="gnrDescription" rows="3" placeholder='例: Used plastic kitchen storage container &quot;XYZ&quot;'></textarea>
-        <div class="field-note"><span id="gnrDescCount">0</span> 文字（目安は約70文字。欄に収まらない場合はPDF生成時に自動縮小され、それでも収まらない場合はお知らせします）</div>
+        <div class="field-note"><span id="gnrDescCount">0</span> 文字（目安は約<span id="gnrDescGuideMax">70</span>文字。欄に収まらない場合はPDF生成時に自動縮小され、それでも収まらない場合はお知らせします）</div>
       </div>
       <button class="btn btn-ghost btn-sm" id="gnrAiDescBtn">✨ AIで英語説明を生成</button>
       <div id="gnrAiMsg" class="message" style="display:none;"></div>
       <div class="field-note">AIに送信されるのは入力欄の商品情報のみです。氏名・連絡先・追跡番号などの個人情報は送信されず、PDF作成はすべてこの端末内で完結します。</div>
 
-      <div class="section-label" style="margin-top:14px;">Part V: Submitter情報</div>
+      <div class="section-label" style="margin-top:14px;">Part V: 提出者情報（Submitter / Certifier）</div>
       <div class="form-group">
-        <label for="gnrCompanyName">35 Submitter company name</label>
+        <label for="gnrCompanyName" id="gnrCompanyNameLabel">35 Submitter company name</label>
         <input type="text" id="gnrCompanyName">
       </div>
       <div class="form-group">
-        <label for="gnrSubmitterTitle">36 Submitter title</label>
+        <label for="gnrSubmitterTitle" id="gnrSubmitterTitleLabel">36 Submitter title</label>
         <input type="text" id="gnrSubmitterTitle">
       </div>
       <div class="form-group">
-        <label for="gnrSubmitterName">37 Submitter name</label>
+        <label for="gnrSubmitterName" id="gnrSubmitterNameLabel">37 Submitter name</label>
         <input type="text" id="gnrSubmitterName">
       </div>
       <div class="form-group">
-        <label for="gnrSubmitterPhone">38 Submitter phone number</label>
+        <label for="gnrSubmitterPhone" id="gnrSubmitterPhoneLabel">38 Submitter phone number</label>
         <input type="text" id="gnrSubmitterPhone">
       </div>
       <div class="form-group">
-        <label for="gnrSubmitterEmail">39 Submitter email address</label>
+        <label for="gnrSubmitterEmail" id="gnrSubmitterEmailLabel">39 Submitter email address</label>
         <input type="email" id="gnrSubmitterEmail">
       </div>
       <div class="form-group">
-        <label for="gnrSubmitterDate">40 Date</label>
+        <label for="gnrSubmitterDate" id="gnrSubmitterDateLabel">40 Date</label>
         <input type="text" id="gnrSubmitterDate" placeholder="MM/DD/YYYY">
       </div>
 

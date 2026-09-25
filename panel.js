@@ -9435,38 +9435,217 @@ window.addEventListener('load', function() {
 
 state.gnr = {
   templateLoaded: false,
+  templateVersion: null, // 'submitter'(旧版)|'certifier'(新版)|null(未判別)。
+                          // gnrUpdateTemplateStatus()が実際に読み込んだ様式PDFから
+                          // 判別してキャッシュする（2026-09-25対応）。
   form: null,     // 確認画面へ進んだ時点のスナップショット
   completed: false // PDFダウンロード成功済みフラグ。trueのまま「ホームへ」を押すとフォームを完全クリアする
                     // （TSCA機能のstate.tsca.completedと同じ扱い）。
 };
 
-/** 様式PDF（gnr_fields.jsonで実測済み）のAcroFormフィールド名。1文字でも違うと
- *  pdf-libのgetTextField/getCheckBoxがthrowするため、実測値と完全一致で書く。
- *  'Option A  product is not regulated by this agency' は "A" と "product" の間に
- *  半角スペースが2つ入っている（様式PDF側のフィールド名をそのまま実測した値）。 */
-var GNR_FIELD = {
-  tracking:    'Tracking number',
-  date:        'date',
-  optionA:     'Option A  product is not regulated by this agency',
-  intendedUse: 'Intended use code',
-  description: 'Description',
-  companyName: '35 Submitter company name',
-  title:       '36 Submitter title',
-  name:        '37 Submitter name',
-  phone:       '38 Submitter phone number',
-  email:       '39 Submitter email address',
-  date40:      '40 Date'
+/** 様式PDFの版対応（2026-09-25追加、同日中に候補名リスト方式へ再改修）。
+ *
+ *  FedExのCPSC Goods Not Registered様式は、実測で確認できているだけで
+ *  フィールド名の異なる3つの変種が存在する:
+ *   1) 'submitter'（旧版。同梱テンプレートdata/cpsc_gnr_template_v1_submitter.pdfが
+ *      該当。Part Vの呼称・フィールド名とも"Submitter"、35〜40番）。
+ *   2) 'certifier'・中井さん提供版（"CPSC Form Not Registered 日本語訳付(4).pdf"。
+ *      Part V見出しは"CERTIFIER INFORMATION"、フィールド名も'34 Certifier Company
+ *      Name'等"Certifier"表記、34〜39番）。
+ *   3) 'certifier'・FedEx公式APAC版（official_apac_gnr.pdf、2026-09-25入手、
+ *      md5=863f808010b0e47e61b99e2233e16ab0）。見た目は2)と同じ現行レイアウト
+ *      （Part V見出しも"CERTIFIER INFORMATION"）だが、内部フィールド名は
+ *      '34 Submitter Company Name'等、表示上は"CERTIFIER"なのに内部名は
+ *      "Submitter"のままという第3の変種。
+ *  当初の実装（版ごとに固定のフィールド名マップを1つだけ持つ
+ *  GNR_FIELD_SUBMITTER/GNR_FIELD_CERTIFIER方式）は、この3)を「未知の様式」として
+ *  null判定・差し替え拒否してしまうことを実測で確認した
+ *  （改修前コードで確認: gnrDetectFormVersion(officialDoc) === null）。
+ *  そのため、「版ごとに固定のフィールド名マップを1つ持つ」方式から、「論理項目
+ *  （tracking・companyNameなど）ごとに、既知の変種の実測フィールド名を候補として
+ *  並べ、実際に読み込んだ様式のAcroFormフィールド名一覧との完全一致（部分一致・
+ *  大文字小文字無視はしない＝誤った欄への書き込みを防ぐ）で解決する」方式
+ *  （GNR_FIELD_CANDIDATES / gnrResolveFieldMap）に変更した。
+ *
+ *  必須論理項目（GNR_REQUIRED_LOGICAL_FIELDS）が1つでも候補名のどれとも一致
+ *  しなければ、様式全体を判別不能（version: null）として安全側（差し替え拒否・
+ *  生成中断）に倒す（フェイルクローズ、方針自体は変更なし）。
+ *
+ *  バージョンラベルは従来どおり'submitter'/'certifier'の2種類のまま（中井さん提供版・
+ *  公式APAC版はどちらも'certifier'として扱い、文字数上限・ページ全コピー等の挙動は
+ *  共通）。判定基準: companyNameが旧版の'35 Submitter company name'に一致すれば
+ *  'submitter'、それ以外（34番始まりの現行レイアウトなら内部名がSubmitter/Certifier
+ *  いずれの表記でも）は'certifier'。
+ *
+ *  Description欄幅の実測（pypdf、2026-09-25、いずれもOption A側）:
+ *    中井さん提供版: 156.24pt（rect x=101.4〜257.64）
+ *    公式APAC版:     155.88pt（rect x=101.88〜257.76、差はわずか0.36pt）
+ *  ほぼ同一のため、GNR_DESCRIPTION_*_CERTIFIER定数（30字/35字、下記参照）は
+ *  変更せず両方の'certifier'変種で共通利用する。
+ *  Option A/B rect実測（pypdf、公式APAC版）:
+ *    Option A rect = [54.0, 650.4, 66.12, 661.32]（中井さん提供版と同一）
+ *    Option B rect = [320.64, 652.56, 332.76, 663.48]（中井さん提供版と同一）
+ *    Intended Use Code(無印) = [130.32, 633.72, 258.48, 648.84]（左列＝Option A側）
+ *    Description(無印)       = [101.88, 614.88, 257.76, 630.0]（左列＝Option A側）
+ *  中井さん提供版と同じ「無印＝Option A側、"_2"＝Option B側」というレイアウトで
+ *  あることを、pdftoppmでレンダリングしたPNGでも目視確認済み。 */
+var GNR_FIELD_CANDIDATES = {
+  tracking:    ['Tracking number', 'Tracking Number'],
+  date:        ['date', 'Date MMDDYYYY', 'Date'],
+  optionA:     ['Option A  product is not regulated by this agency', 'Option A  Product is not regulated by this agency'],
+  intendedUse: ['Intended use code', 'Intended Use Code'],
+  description: ['Description'],
+  companyName: ['35 Submitter company name', '34 Certifier Company Name', '34 Submitter Company Name'],
+  title:       ['36 Submitter title', '35 Certifier Title', '35 Submitter Title'],
+  name:        ['37 Submitter name', '36 Certifier Name', '36 Submitter Name'],
+  phone:       ['38 Submitter phone number', '37 Certifier Phone Number', '37 Submitter Phone Number'],
+  email:       ['39 Submitter email address', '38 Certifier Email Address', '38 Submitter Email Address'],
+  date40:      ['40 Date', '39 Date MMDDYYYY', '39 Date']
 };
 
-/** 様式差し替え時のバリデーション対象（この機能が実際に書き込む項目のうち、
- *  差し替えPDFに無いと即座に書き込み失敗する主要フィールドのみを必須とする）。 */
-var GNR_REQUIRED_FIELD_NAMES = [
-  GNR_FIELD.tracking,
-  GNR_FIELD.optionA,
-  GNR_FIELD.intendedUse,
-  GNR_FIELD.description,
-  GNR_FIELD.companyName
-];
+/** この機能が実際に書き込む必須論理項目（差し替え候補PDFの検証で使う。1つでも
+ *  候補名のどれとも一致しなければ様式全体を判別不能扱いにする＝フェイルクローズ）。 */
+var GNR_REQUIRED_LOGICAL_FIELDS = ['tracking', 'optionA', 'intendedUse', 'description', 'companyName'];
+
+/** 必須論理項目が未解決のときにユーザー向けエラーに表示する日本語ラベル
+ *  （gnrMissingRequiredFieldsが使う）。 */
+var GNR_REQUIRED_FIELD_LABELS = {
+  tracking: 'Tracking number',
+  optionA: 'Option A（免責チェックボックス）',
+  intendedUse: 'Intended use code',
+  description: 'Description',
+  companyName: '会社名（Submitter/Certifier company name）'
+};
+
+/** フィールド名の配列（AcroFormから実測した名前一覧）を、論理項目ごとの候補名リスト
+ *  （GNR_FIELD_CANDIDATES）と完全一致で照合し、実際に書き込むべき具体的なフィールド名
+ *  マップを解決する（pdf-libのdocに非依存にしてテストを容易にするため分離）。
+ *  各論理項目について、候補配列の先頭から順にnamesに含まれる最初の1件を採用する
+ *  （部分一致・大文字小文字無視はしない＝誤った欄への書き込みを防ぐ）。
+ *  必須論理項目（GNR_REQUIRED_LOGICAL_FIELDS）が1つでも解決できなければ、
+ *  { version: null, map: null, missingRequired: [...] } を返す（安全側）。
+ *
+ *  系統（版）整合性チェック（2026-09-25追加）: GNR_FIELD_CANDIDATESの各候補配列は
+ *  「配列index 0 = submitter系統（旧版）、index 1以降 = certifier系統（現行版。
+ *  中井さん提供版・公式APAC版など内部フィールド名の実装違いはすべて'certifier'に
+ *  丸める）」という並び順で書かれている。必須論理項目のうちdescription以外
+ *  （tracking/optionA/intendedUse/companyName。descriptionは3変種すべてで同一の
+ *  'Description'という文字列のため系統を判別できず対象外とする）について、
+ *  実際に一致した候補の系統がすべて揃っているかを確認し、揃っていなければ
+ *  （＝submitter系統のフィールドとcertifier系統のフィールドが混在した、想定外の
+ *  破損・偽装テンプレート等）version: null で拒否する（フェイルクローズ）。
+ *  実在する3変種（旧版・中井さん提供版・公式APAC版）はいずれも内部で系統が
+ *  一貫しているため、この整合性チェックで正規の様式が誤って拒否されることはない
+ *  （各変種でのgnrResolveFieldMap()の実測結果はtest_gnr_versions.js参照）。
+ *
+ *  版の判定はcompanyNameの系統をそのまま採用する: companyNameが旧版の
+ *  '35 Submitter company name' に一致していれば'submitter'、それ以外（現行版の
+ *  いずれの実装違いでも）は'certifier'。
+ *  戻り値: { version: 'submitter'|'certifier'|null, map: {...}|null, missingRequired: [...] }。 */
+function gnrResolveFieldMap(names) {
+  var map = {};
+  var matchedIndex = {}; // 各論理項目について、どの候補（配列index）で一致したか（-1=未解決）
+  Object.keys(GNR_FIELD_CANDIDATES).forEach(function(key) {
+    var candidates = GNR_FIELD_CANDIDATES[key];
+    var found = null;
+    var idx = -1;
+    for (var i = 0; i < candidates.length; i++) {
+      if (names.indexOf(candidates[i]) !== -1) { found = candidates[i]; idx = i; break; }
+    }
+    map[key] = found;
+    matchedIndex[key] = idx;
+  });
+
+  var missingRequired = GNR_REQUIRED_LOGICAL_FIELDS.filter(function(key) { return !map[key]; });
+  if (missingRequired.length) {
+    return { version: null, map: null, missingRequired: missingRequired };
+  }
+
+  var familyOf = function(key) { return matchedIndex[key] === 0 ? 'submitter' : 'certifier'; };
+  var familyCheckKeys = GNR_REQUIRED_LOGICAL_FIELDS.filter(function(key) { return key !== 'description'; });
+  var families = familyCheckKeys.map(familyOf);
+  var mixed = families.some(function(fam) { return fam !== families[0]; });
+  if (mixed) {
+    return { version: null, map: null, missingRequired: [] };
+  }
+
+  var version = familyOf('companyName');
+  return { version: version, map: map, missingRequired: [] };
+}
+
+/** フィールド名の配列から様式のバージョンだけを判別する（'submitter'|'certifier'|null）。
+ *  gnrResolveFieldMap()の薄いラッパー（テストのしやすさ・既存呼び出し元との互換のため
+ *  残す）。 */
+function gnrDetectFormVersionFromNames(names) {
+  return gnrResolveFieldMap(names).version;
+}
+
+/** pdf-libで読み込んだPDFDocumentから様式のバージョンを判別する
+ *  （'submitter'|'certifier'|null）。フォーム自体が読めない場合はnull。 */
+function gnrDetectFormVersion(doc) {
+  try {
+    var form = doc.getForm();
+    var names = form.getFields().map(function(f) { return f.getName(); });
+    return gnrDetectFormVersionFromNames(names);
+  } catch (e) {
+    return null;
+  }
+}
+
+/** pdf-libで読み込んだPDFDocumentから、実際に書き込むべき具体的なフィールド名マップを
+ *  解決する（{ version, map, missingRequired }）。gnrGeneratePdf()が生成時に使う
+ *  （バージョンの判定だけでなく、そのバージョン内でどの実際のフィールド名を使うかも
+ *  同時に得られる。中井さん提供版・公式APAC版のように同じ'certifier'でも実際の
+ *  フィールド名が異なる変種があるため、gnrDetectFormVersion()だけでは書き込み先が
+ *  決まらない）。フォーム自体が読めない場合はversion:null・map:null・
+ *  missingRequired:必須論理項目すべて。 */
+function gnrResolveFieldMapFromDoc(doc) {
+  try {
+    var form = doc.getForm();
+    var names = form.getFields().map(function(f) { return f.getName(); });
+    return gnrResolveFieldMap(names);
+  } catch (e) {
+    return { version: null, map: null, missingRequired: GNR_REQUIRED_LOGICAL_FIELDS.slice() };
+  }
+}
+
+/** バージョン識別子を画面表示用の日本語ラベルに変換する。 */
+function gnrVersionLabel(version) {
+  if (version === 'certifier') return '現行版・Certifier様式';
+  if (version === 'submitter') return '旧版・Submitter様式';
+  return '様式不明';
+}
+
+/** Part V（会社情報欄）の確認画面表示ラベル。様式のバージョンにより呼称・番号が
+ *  異なる（旧版=Submitter・35〜40番、新版=Certifier・34〜39番）ため、
+ *  state.gnr.templateVersion（gnrUpdateTemplateStatus()が判別・キャッシュ済み、
+ *  gnrGeneratePdf()は生成時点の実測結果で上書きする）を経由して切り替える。
+ *  未判別（バージョン確認が完了していない等）の場合はsubmitter側を安全側の既定と
+ *  して返す（2026-09-25追記: 同梱テンプレートは現在'certifier'＝FedEx公式APAC版
+ *  だが、判別未完了時の既定値はバージョンとは独立した設計判断のため据え置く。
+ *  表示ラベルのみに影響し、実際の書き込み先フィールド名はgnrGeneratePdf()が
+ *  生成時に読み込んだ様式から改めて判別するため、ここでの既定値選択が書き込み
+ *  失敗に直結することはない）。 */
+function gnrPartVLabels() {
+  if (state.gnr.templateVersion === 'certifier') {
+    return {
+      companyName: '34 Certifier Company Name',
+      title: '35 Certifier Title',
+      name: '36 Certifier Name',
+      phone: '37 Certifier Phone Number',
+      email: '38 Certifier Email Address',
+      date40: '39 Date'
+    };
+  }
+  return {
+    companyName: '35 Submitter company name',
+    title: '36 Submitter title',
+    name: '37 Submitter name',
+    phone: '38 Submitter phone number',
+    email: '39 Submitter email address',
+    date40: '40 Date'
+  };
+}
 
 /** Description欄の入力中カウンタ用の目安文字数（2026-08-13 実機テストで発覚した不具合
  *  への対応）。旧実装は様式の欄の実寸を無視した固定120字上限だったが、実際の様式PDFの
@@ -9493,8 +9672,47 @@ var GNR_DESCRIPTION_GUIDE_MAX = 70;
  *  3箇所すべてで共通に参照する（値がずれないようにするため）。
  *  それでも「収まる保証」ではなく目標値であり、最終的な安全網は変わらず
  *  gnrGeneratePdf()の欄幅実測ブロック（GNR_FIT_MIN_FONT_SIZEまで縮小・生成ブロック）
- *  が担う。 */
+ *  が担う。
+ *  【2026-09-25追記】この70/60という値は様式の'submitter'（旧版）のDescription欄
+ *  実寸（247.9x15.0pt）に基づく値であり、以後は「submitter版の上限」という位置づけ
+ *  になる。'certifier'（新版）はDescription欄が大幅に狭いため、別途
+ *  GNR_DESCRIPTION_GUIDE_MAX_CERTIFIER / GNR_DESCRIPTION_STRICT_MAX_CERTIFIERを持つ。
+ *  呼び出し側は必ずgnrDescriptionLimits()（現在アクティブな様式のバージョンに応じて
+ *  どちらかを返す）経由で参照し、この2定数・下記2定数を直接参照しない。 */
 var GNR_DESCRIPTION_STRICT_MAX = 60;
+
+/** 'certifier'（新版）様式のDescription欄（Option A側）の文字数上限（2026-09-25追加）。
+ *  新版のDescription欄（Option A側）は101.4〜257.64pt（幅156.24pt、pypdf実測。
+ *  submitter版の247.92ptの約63%）とsubmitter版よりかなり狭いため、submitter版と
+ *  同じ60字/70字では収まらない。vendor/pdf-lib.min.jsのHelvetica標準フォントで
+ *  widthOfTextAtSizeを実測した結果（8pt、maxWidth=156.24-GNR_FIT_PADDING_X(4)=152.24pt）:
+ *    - 典型的な英語表記（例: "Used Goku Figure For Ages 15+"、29字）は
+ *      width≈115.1pt（十分な余裕）。
+ *    - 大文字が多い意地悪なケース（1語の連続大文字ブランド名を含む）は、
+ *      30字でwidth≈136.9pt（余裕15.3pt）、35字でwidth≈154.5ptと欄をわずかに
+ *      超え始める。
+ *  submitter版の60字選定時と同じ考え方（意地悪ケースでも一定の余裕を残す）で、
+ *  certifier版は30字（目安表示は35字）を採用した。それでも収まる保証ではなく
+ *  目標値である点、最終安全網がgnrGeneratePdf()の欄幅実測フィット処理（収まらなければ
+ *  生成ブロック）である点はsubmitter版と同じ。 */
+var GNR_DESCRIPTION_GUIDE_MAX_CERTIFIER = 35;
+var GNR_DESCRIPTION_STRICT_MAX_CERTIFIER = 30;
+
+var GNR_DESCRIPTION_LIMITS = {
+  submitter: { guideMax: GNR_DESCRIPTION_GUIDE_MAX, strictMax: GNR_DESCRIPTION_STRICT_MAX },
+  certifier: { guideMax: GNR_DESCRIPTION_GUIDE_MAX_CERTIFIER, strictMax: GNR_DESCRIPTION_STRICT_MAX_CERTIFIER }
+};
+
+/** 現在アクティブな様式PDF（state.gnr.templateVersion、gnrUpdateTemplateStatus()が
+ *  判別してキャッシュする）に対応するDescription欄の文字数上限（{guideMax, strictMax}）
+ *  を返す。バージョン未判別（初回読み込み中・判別失敗）の場合はsubmitter側（数値の
+ *  緩い方）を安全側の既定として返す（2026-09-25追記: 同梱テンプレートは現在
+ *  'certifier'＝FedEx公式APAC版だが、この既定値は判別未完了時の一時表示にのみ
+ *  影響し、最終的な収まりの判定は常にgnrGeneratePdf()が実際の様式の欄幅を
+ *  実測して行うため、ここでの既定値選択が書き込み失敗に直結することはない）。 */
+function gnrDescriptionLimits() {
+  return GNR_DESCRIPTION_LIMITS[state.gnr.templateVersion] || GNR_DESCRIPTION_LIMITS.submitter;
+}
 
 var GNR_DEFAULT_INTENDED_USE = '130.000'; // Option A免責運用の既定Intended use code
 
@@ -9571,19 +9789,73 @@ function openGnrSection() {
   gnrEnterForm();
 }
 
-/** 様式PDFの状態表示（差し替え済み／同梱）と差し替えリセットボタンの表示を更新する */
+/** GNR入力フォーム（Part V）のラベルを、確認画面と同じgnrPartVLabels()に従って
+ *  書き換える（2026-09-25 独立レビュー指摘対応: 確認画面（gnrProceedToConfirm）は
+ *  様式のバージョンに応じてラベルが切り替わるのに、入力フォーム側のラベルは
+ *  "35 Submitter company name"〜"40 Date"に固定されたままだった）。
+ *  panel.html側で各<label>にgnrCompanyNameLabel等のidを振ってあり、ここではその
+ *  textContentを差し替えるだけで、for属性（クリックでの入力欄フォーカス）等の既存の
+ *  挙動には触れない。gnrUpdateTemplateStatus()（様式の状態が変わるたび呼ばれる：
+ *  フォームを開いた時・差し替え成功時・リセット時）から呼ぶことで、常に「今読み込んで
+ *  いる様式」のラベルに追従する。要素が無ければ何もしない（安全側）。 */
+function gnrApplyPartVLabels() {
+  var labels = gnrPartVLabels();
+  var idToLabel = [
+    ['gnrCompanyNameLabel', labels.companyName],
+    ['gnrSubmitterTitleLabel', labels.title],
+    ['gnrSubmitterNameLabel', labels.name],
+    ['gnrSubmitterPhoneLabel', labels.phone],
+    ['gnrSubmitterEmailLabel', labels.email],
+    ['gnrSubmitterDateLabel', labels.date40]
+  ];
+  idToLabel.forEach(function(pair) {
+    var el = document.getElementById(pair[0]);
+    if (el) el.textContent = pair[1];
+  });
+}
+
+/** 様式PDFの状態表示（差し替え済み／同梱）と差し替えリセットボタンの表示を更新する。
+ *  2026-09-25追加: 様式のバージョン（'submitter'旧版／'certifier'新版）も実際に
+ *  読み込んで判別し、state.gnr.templateVersionにキャッシュする（同梱ファイルの
+ *  中身を決め打ちしない。data/cpsc_gnr_template.pdfは2026-09-25にFedEx公式APAC版
+ *  ＝'certifier'へ差し替え済みだが、将来さらに差し替えられた場合もコード変更なしで
+ *  正しく判別・表示されるようにするため）。バイト列の読み込み・PDF解析は非同期の
+ *  ため、判別が終わるまでは「確認中…」の暫定表示のまま残す。
+ *  判別開始時点（既知の値、または前回までのキャッシュ）と、実際に判別が完了した時点の
+ *  両方でgnrApplyPartVLabels()・gnrUpdateDescCount()を呼び、入力フォームのPart V
+ *  ラベル・Description欄の文字数目安を様式のバージョンに追従させる
+ *  （独立レビュー指摘対応、2026-09-25）。 */
 function gnrUpdateTemplateStatus() {
   chrome.storage.local.get(['_hsGnrTemplatePdf'], function(stored) {
     var hasCustom = !!stored._hsGnrTemplatePdf;
     state.gnr.templateLoaded = hasCustom;
     var statusEl = document.getElementById('gnrTemplateStatusText');
     var resetBtn = document.getElementById('gnrResetTemplateBtn');
+    if (resetBtn) resetBtn.style.display = hasCustom ? '' : 'none';
     if (statusEl) {
       statusEl.textContent = hasCustom
-        ? '差し替えた様式を使用中です。'
-        : '同梱の様式（FedEx CPSC Goods Not Registered）を使用中です。';
+        ? '差し替えた様式を使用中です（様式の版を確認中…）'
+        : '同梱の様式（FedEx CPSC Goods Not Registered）を使用中です（様式の版を確認中…）';
     }
-    if (resetBtn) resetBtn.style.display = hasCustom ? '' : 'none';
+    // 判別完了前でも、直近までにキャッシュされている値（前回判別済みの値、または
+    // 既定のsubmitter）でひとまず表示を合わせておく。
+    gnrApplyPartVLabels();
+    gnrUpdateDescCount();
+
+    gnrGetTemplateBytes(function(bytes, err) {
+      if (!bytes || typeof PDFLib === 'undefined') return; // 判別失敗時は「確認中…」表示のまま残す（黙って誤表示しない）
+      PDFLib.PDFDocument.load(bytes).then(function(doc) {
+        var version = gnrDetectFormVersion(doc);
+        state.gnr.templateVersion = version;
+        gnrApplyPartVLabels();
+        gnrUpdateDescCount();
+        if (!statusEl) return;
+        var label = gnrVersionLabel(version);
+        statusEl.textContent = hasCustom
+          ? ('差し替えた様式（' + label + '）を使用中です。')
+          : ('同梱の様式（FedEx CPSC Goods Not Registered・' + label + '）を使用中です。');
+      }).catch(function() { /* 判別失敗時は「確認中…」表示のまま残す */ });
+    });
   });
 }
 
@@ -9607,16 +9879,27 @@ function gnrGetTemplateBytes(callback) {
   });
 }
 
-/** 差し替え候補PDFに、この機能が書き込む必須フィールド（GNR_REQUIRED_FIELD_NAMES）が
- *  すべて存在するかを検証する。フォーム自体が読めない場合は全項目を不足扱いにする。
- *  戻り値: 不足しているフィールド名の配列（問題なければ空配列）。 */
+/** 差し替え候補PDFに、この機能が書き込む必須項目がすべて解決できるかを検証する
+ *  （2026-09-25対応、同日中に候補名リスト方式へ再改修: gnrResolveFieldMap()で
+ *  論理項目ごとに候補名との完全一致を試み、既知のどの変種（'submitter'・
+ *  'certifier'の中井さん提供版・公式APAC版のいずれ）でも受け入れられるようにする）。
+ *  フォーム自体が読めない、またはどの変種にも一致しない場合は、必須論理項目
+ *  すべてを不足扱いにする（黙って受け入れて後から書き込みエラーになるのを防ぐ、
+ *  安全側の既定＝フェイルクローズ）。
+ *  戻り値: { version: 'submitter'|'certifier'|null, missing: [...] }
+ *  （missingは不足している項目の日本語ラベル配列。問題なければ空配列）。 */
 function gnrMissingRequiredFields(doc) {
   try {
     var form = doc.getForm();
     var names = form.getFields().map(function(f) { return f.getName(); });
-    return GNR_REQUIRED_FIELD_NAMES.filter(function(n) { return names.indexOf(n) === -1; });
+    var result = gnrResolveFieldMap(names);
+    if (!result.version) {
+      var labels = result.missingRequired.map(function(key) { return GNR_REQUIRED_FIELD_LABELS[key] || key; });
+      return { version: null, missing: labels };
+    }
+    return { version: result.version, missing: [] };
   } catch (e) {
-    return GNR_REQUIRED_FIELD_NAMES.slice();
+    return { version: null, missing: GNR_REQUIRED_LOGICAL_FIELDS.map(function(key) { return GNR_REQUIRED_FIELD_LABELS[key]; }) };
   }
 }
 
@@ -9643,15 +9926,17 @@ function gnrHandleFileSelect(file) {
     }
 
     PDFLib.PDFDocument.load(arrayBuffer).then(function(doc) {
-      var missing = gnrMissingRequiredFields(doc);
-      if (missing.length) {
+      var result = gnrMissingRequiredFields(doc);
+      if (result.missing.length) {
+        var versionNote = result.version ? '' : '（様式のバージョンも判別できませんでした）';
         showMessage(msgEl, 'error',
-          'このPDFには必須のフォーム項目が見つからないため、差し替えを中止しました。不足項目: ' + missing.join(' / '));
+          'このPDFには必須のフォーム項目が見つからないため、差し替えを中止しました' + versionNote + '。不足項目: ' + result.missing.join(' / '));
         return;
       }
       chrome.storage.local.set({ _hsGnrTemplatePdf: base64 }, function() {
         state.gnr.templateLoaded = true;
-        showMessage(msgEl, 'success', '差し替えた様式PDFを読み込みました（必須フォーム項目を確認しました）。');
+        state.gnr.templateVersion = result.version;
+        showMessage(msgEl, 'success', '差し替えた様式PDF（' + gnrVersionLabel(result.version) + '）を読み込みました（必須フォーム項目を確認しました）。');
         gnrUpdateTemplateStatus();
       });
     }).catch(function(err) {
@@ -9668,6 +9953,7 @@ function gnrHandleFileSelect(file) {
 function gnrResetTemplate() {
   chrome.storage.local.remove(['_hsGnrTemplatePdf'], function() {
     state.gnr.templateLoaded = false;
+    state.gnr.templateVersion = null; // gnrUpdateTemplateStatus()が直後に再判別してキャッシュし直す
     var fileInput = document.getElementById('gnrFileInput');
     if (fileInput) fileInput.value = '';
     var msgEl = document.getElementById('gnrUploadMsg');
@@ -9677,17 +9963,25 @@ function gnrResetTemplate() {
 }
 
 /** Description欄の文字数カウンタを更新する（正規化後の1行の長さで判定・表示する）。
- *  GNR_DESCRIPTION_GUIDE_MAXは様式の欄の実寸から実測した「目安」であり、超過時は
- *  赤字強調するが、この時点では入力をブロックしない（黙って切り捨てない）。
+ *  gnrDescriptionLimits().guideMaxは様式の欄の実寸から実測した「目安」であり
+ *  （2026-09-25: 様式バージョンにより値が異なるためgnrDescriptionLimits()経由に変更）、
+ *  超過時は赤字強調するが、この時点では入力をブロックしない（黙って切り捨てない）。
  *  実際に欄へ収まるかどうかの最終判定・生成ブロックは、実際に読み込んだ様式PDFの
- *  欄の実寸を使って gnrGeneratePdf() が行う（差し替え様式にも正しく対応するため）。 */
+ *  欄の実寸を使って gnrGeneratePdf() が行う（差し替え様式にも正しく対応するため）。
+ *  2026-09-25追記（独立レビュー指摘対応）: 案内文中の「目安は約N文字」のNも、
+ *  panel.html側に振ったid（gnrDescGuideMax）経由でgnrDescriptionLimits().guideMaxの
+ *  実際の値に書き換える（従来は70固定のHTML文言のままで、様式が新版'certifier'の
+ *  場合に実際の目安値35と食い違っていた）。 */
 function gnrUpdateDescCount() {
   var el = document.getElementById('gnrDescription');
   var countEl = document.getElementById('gnrDescCount');
+  var guideMaxEl = document.getElementById('gnrDescGuideMax');
+  var guideMax = gnrDescriptionLimits().guideMax;
+  if (guideMaxEl) guideMaxEl.textContent = String(guideMax);
   if (!el || !countEl) return;
   var len = gnrNormalizeDescription(el.value).length;
   countEl.textContent = String(len);
-  countEl.className = (len > GNR_DESCRIPTION_GUIDE_MAX) ? 'gnr-count-warn' : '';
+  countEl.className = (len > guideMax) ? 'gnr-count-warn' : '';
 }
 
 /** AI入力補助バッジの表示切り替え */
@@ -9746,11 +10040,12 @@ function gnrEnterForm() {
  *  TSCA機能のtscaAiSystemPrompt()を「共通基準」として、状態(Used/New)判定・年齢固定値・
  *  Collectible形式・他セラー年齢表記コピー禁止の各ルールをGNR用に合わせて移植した
  *  （2026-08-13 対応。TSCA機能自体（tscaAiSystemPrompt）は変更していない）。
- *  文字数の厳格な上限（GNR_DESCRIPTION_STRICT_MAX＝60字）をプロンプトに明記する
+ *  文字数の厳格な上限（GNR_DESCRIPTION_STRICT_MAX＝60字。※submitter版のみ。
+ *  certifier版は30字。下記【2026-09-25追記】参照）をプロンプトに明記する
  *  （2026-08-13再対応: 一度は「文字数上限は書かない」方針にしたが、実機でCollectible形式＋
  *  年齢表記により115字のDescriptionが生成され、gnrGeneratePdf()の欄幅実測ブロックに
  *  毎回引っかかってPDF生成まで到達できない不具合が発生したため）。
- *  GNR_DESCRIPTION_STRICT_MAX(60)は、同梱テンプレートのDescription欄(247.9x15.0pt)を
+ *  GNR_DESCRIPTION_STRICT_MAX(60、※submitter版のみ)は、同梱テンプレートのDescription欄(247.9x15.0pt)を
  *  8pt（gnrGeneratePdfのフォント下限）でpdf-libのwidthOfTextAtSizeで実測した結果に基づく
  *  安全側の値: 「Collectible <type> "<ALL-CAPS 1語の商品名>", Not for Children (Age 15+)」
  *  のような大文字が多い意地悪な文字列では63文字時点で欄をわずかに超え始めることを確認した
@@ -9761,8 +10056,14 @@ function gnrEnterForm() {
  *  年齢表記の機械ガードは既存のtscaFindInvalidAgeLabels()をそのまま流用する
  *  （gnrGenerateDescription/gnrRunAiFromPageFlow/gnrGoToConfirm参照）。
  *  60字超過時の自動短縮リトライはgnrFinalizeAiDescription()が行う
- *  （TSCA機能のtscaFinalizeAiTitle()と同じ「1回だけAIに短縮を再依頼する」パターン）。 */
+ *  （TSCA機能のtscaFinalizeAiTitle()と同じ「1回だけAIに短縮を再依頼する」パターン）。
+ *  【2026-09-25追記】上記はいずれも様式'submitter'（旧版）の60字の話。本関数は実際には
+ *  gnrDescriptionLimits().strictMaxを参照するため、'certifier'（新版）読み込み中は
+ *  30字（GNR_DESCRIPTION_STRICT_MAX_CERTIFIER）がプロンプトに明記される。 */
 function gnrAiSystemPrompt() {
+  // Description欄の文字数上限は様式のバージョン（'submitter'旧版/'certifier'新版）
+  // により異なる（2026-09-25対応、gnrDescriptionLimits参照）。
+  var strictMax = gnrDescriptionLimits().strictMax;
   return [
     'You are helping prepare a US CPSC (Consumer Product Safety Commission) "Certificate of Compliance —',
     'Goods Not Regulated" declaration for a shipment of used/secondhand consumer goods exported from Japan',
@@ -9770,7 +10071,7 @@ function gnrAiSystemPrompt() {
     'Given the product information below (it may be in Japanese), write ONE single-line factual English',
     'product description for the "Description" field of the form.',
     'Rules:',
-    '- ONE line only (no line breaks). NEVER exceed ' + GNR_DESCRIPTION_STRICT_MAX + ' characters in total,',
+    '- ONE line only (no line breaks). NEVER exceed ' + strictMax + ' characters in total,',
     '  including spaces and punctuation. This is an ABSOLUTE requirement, not a target.',
     '- Factual only. No exaggeration, no marketing or promotional language.',
     '- Start with the condition word "Used" or "New":',
@@ -9801,7 +10102,7 @@ function gnrAiSystemPrompt() {
     '- Do NOT include model numbers, materials, or percentages. Keep it short and factual.',
     '- The condition word ("Used"/"New") and the age statement suffix (when the product is a toy or',
     '  collectible) are MANDATORY and must NEVER be dropped to save space.',
-    '- Character budget (how to ALWAYS stay within ' + GNR_DESCRIPTION_STRICT_MAX + ' characters), in this priority order:',
+    '- Character budget (how to ALWAYS stay within ' + strictMax + ' characters), in this priority order:',
     '  (a) First, omit the brand name if the total would otherwise exceed the limit.',
     '  (b) Next, shorten the product name to just the core character/card/product name (drop',
     '      series names and subtitles, e.g. "Ultimate Madoka & Devil Homura" -> "Madoka & Homura").',
@@ -9888,9 +10189,12 @@ function gnrFindAgeLabelError(description) {
  *  パターンを踏襲）。状態語(Used/New)と年齢表記サフィックス（該当商品のみ）は維持させ、
  *  (a)", by <brand>"省略 (b)商品名短縮 (c)item type簡潔化 の優先順位で短縮させる。 */
 function gnrShortenDescriptionPrompt() {
+  // Description欄の文字数上限は様式のバージョンにより異なる（2026-09-25対応、
+  // gnrDescriptionLimits参照）。
+  var strictMax = gnrDescriptionLimits().strictMax;
   return [
     'The product description below is too long to fit on one line of a US customs form.',
-    'Rewrite it so the WHOLE description is ' + GNR_DESCRIPTION_STRICT_MAX + ' characters or fewer.',
+    'Rewrite it so the WHOLE description is ' + strictMax + ' characters or fewer.',
     'This is an ABSOLUTE requirement.',
     'Shorten in this priority order:',
     '  (a) First, omit the brand name if present.',
@@ -9909,8 +10213,10 @@ function gnrShortenDescriptionPrompt() {
  *  GNRへ移植した。実機で、Collectible形式＋年齢表記の導入によりAI生成Descriptionが
  *  115字になり、gnrGeneratePdf()の欄幅実測ブロックに毎回引っかかってPDF生成まで
  *  到達できない不具合が発生したための対応）。
- *  1) GNR_DESCRIPTION_STRICT_MAX（60字）を超えていたら、AIに1回だけ短縮を再依頼する。
- *  2) 短縮後も60字を超える場合は、現行どおりエラー表示のみ（Descriptionには結果を
+ *  1) GNR_DESCRIPTION_STRICT_MAX（60字。※submitter版のみ。certifier版は30字。実際には
+ *     下記のとおりgnrDescriptionLimits().strictMaxを参照する）を超えていたら、AIに
+ *     1回だけ短縮を再依頼する。
+ *  2) 短縮後も同じ上限を超える場合は、現行どおりエラー表示のみ（Descriptionには結果を
  *     そのまま入れたままにし、黙って切り捨てない。手動修正できる）。
  *  3) 年齢表記の機械ガード（gnrFindAgeLabelError、TSCA共通基準）は短縮後の最終文字列に
  *     対して適用する。
@@ -9921,18 +10227,21 @@ function gnrShortenDescriptionPrompt() {
 function gnrFinalizeAiDescription(description, msgEl, done) {
   // ブランド不明時のプレースホルダー語・空角括弧を機械的に除去（2026-08-14対応）
   description = sanitizeBrandPlaceholder(description);
+  // Description欄の文字数上限は様式のバージョンにより異なる（2026-09-25対応、
+  // gnrDescriptionLimits参照）。以降のtooLong判定はこの値を使う。
+  var strictMax = gnrDescriptionLimits().strictMax;
 
   function finish(desc, tooLong) {
     var errs = [];
     if (tooLong) {
-      errs.push('Descriptionが' + GNR_DESCRIPTION_STRICT_MAX + '文字を超えています（現在' + desc.length + '文字）。手動で短くしてください。');
+      errs.push('Descriptionが' + strictMax + '文字を超えています（現在' + desc.length + '文字）。手動で短くしてください。');
     }
     var ageErr = gnrFindAgeLabelError(desc);
     if (ageErr) errs.push(ageErr);
     done(desc, errs.length ? errs.join('\n') : null);
   }
 
-  if (description.length <= GNR_DESCRIPTION_STRICT_MAX) {
+  if (description.length <= strictMax) {
     finish(description, false);
     return;
   }
@@ -9959,7 +10268,7 @@ function gnrFinalizeAiDescription(description, msgEl, done) {
       return;
     }
     retry.description = sanitizeBrandPlaceholder(retry.description);
-    finish(retry.description, retry.description.length > GNR_DESCRIPTION_STRICT_MAX);
+    finish(retry.description, retry.description.length > strictMax);
   });
 }
 
@@ -10004,7 +10313,8 @@ function gnrGenerateDescription() {
         return;
       }
       // gnrFinalizeAiDescriptionがerrText無しで返す時点で
-      // finalDescription.length <= GNR_DESCRIPTION_STRICT_MAX(60) < GNR_DESCRIPTION_GUIDE_MAX(70)
+      // finalDescription.length <= gnrDescriptionLimits().strictMax < gnrDescriptionLimits().guideMax
+      // （様式バージョンに対応する上限。submitter=60/70・certifier=30/35のいずれか）
       // が保証されるため、目安超過の警告は不要（常に目安以内で収まっている）。
       msgEl.style.display = 'none';
     });
@@ -10016,10 +10326,10 @@ function gnrGenerateDescription() {
 // -------------------------------------------------------
 
 /** 記入フォームの内容を検証し、確認画面へ進む。
- *  Description必須、Submitter company name必須（GNR_REQUIRED_FIELD_NAMESのうち
- *  ユーザーが直接入力する項目）、および年齢表記の機械ガード（TSCA共通基準。
- *  2026-08-13追加）をここでチェックする。黙って切り捨てたり書き換えたりはせず、
- *  問題があればアラートで知らせて止める。
+ *  Description必須、会社名必須（GNR_REQUIRED_LOGICAL_FIELDSのうちユーザーが直接入力する
+ *  項目。表示ラベルは様式のバージョンによりgnrPartVLabels()経由で切り替える）、
+ *  および年齢表記の機械ガード（TSCA共通基準。2026-08-13追加）をここでチェックする。
+ *  黙って切り捨てたり書き換えたりはせず、問題があればアラートで知らせて止める。
  *  Descriptionの文字数上限チェックはここでは行わない（2026-08-13
  *  実機テストで発覚した不具合対応）。様式の欄に収まるかどうかは実際に読み込んだ
  *  様式PDFの欄の実寸とフォントサイズの実測でしか正確に判定できないため、
@@ -10047,7 +10357,7 @@ function gnrGoToConfirm() {
     return;
   }
   if (!companyName) {
-    alert('35 Submitter company name を入力してください。');
+    alert(gnrPartVLabels().companyName + ' を入力してください。');
     return;
   }
 
@@ -10069,22 +10379,25 @@ function gnrGoToConfirm() {
   gnrProceedToConfirm(f);
 }
 
-/** 検証通過後、確認画面を構築して表示する。 */
+/** 検証通過後、確認画面を構築して表示する。Part V（会社情報欄）のラベルは
+ *  gnrPartVLabels()経由で様式のバージョン（state.gnr.templateVersion）に応じて
+ *  切り替える（2026-09-25対応）。 */
 function gnrProceedToConfirm(f) {
   state.gnr.form = f;
 
+  var labels = gnrPartVLabels();
   var rows = [
     ['Tracking number', f.tracking || '（未入力・後で手書き）'],
     ['Date', f.date || '(未入力)'],
     ['Intended use code', f.intendedUse],
     ['Description', f.description],
     ['Option A', 'product is not regulated by this agency（チェックします）'],
-    ['35 Submitter company name', f.companyName],
-    ['36 Submitter title', f.submitterTitle || '(未入力・任意)'],
-    ['37 Submitter name', f.submitterName || '(未入力・任意)'],
-    ['38 Submitter phone number', f.submitterPhone || '(未入力・任意)'],
-    ['39 Submitter email address', f.submitterEmail || '(未入力・任意)'],
-    ['40 Date', f.submitterDate || '(未入力・任意)']
+    [labels.companyName, f.companyName],
+    [labels.title, f.submitterTitle || '(未入力・任意)'],
+    [labels.name, f.submitterName || '(未入力・任意)'],
+    [labels.phone, f.submitterPhone || '(未入力・任意)'],
+    [labels.email, f.submitterEmail || '(未入力・任意)'],
+    [labels.date40, f.submitterDate || '(未入力・任意)']
   ];
 
   var table = document.getElementById('gnrConfirmTable');
@@ -10206,9 +10519,11 @@ function gnrRemoveWidgetAnnots(pageNode, context) {
  *  背景（配布先ユーザーからの不具合報告）: 従来はAcroFormのテキストフィールド／
  *  チェックボックスに値を書き込む方式（pdf-libのフォームAPI）だった。この方式は、
  *  ウィジェット注釈を描画しない閲覧環境（一部スマホビューア・メール添付プレビュー等）
- *  では記入した値が一切見えず白紙のPDFに見えてしまう。さらに同梱の様式PDF
- *  （data/cpsc_gnr_template.pdf）はAcroForm/Fields側とページのAnnots側でフィールド
- *  オブジェクトが分裂した欠陥構造を持つ（2026-08-13実機テストで発覚。pypdfで両
+ *  では記入した値が一切見えず白紙のPDFに見えてしまう。さらに当時同梱していた様式PDF
+ *  （旧版。2026-09-25現在はdata/cpsc_gnr_template_v1_submitter.pdfとしてアーカイブ、
+ *  同梱ファイル自体は同日にFedEx公式APAC版へ差し替え済み）はAcroForm/Fields側と
+ *  ページのAnnots側でフィールドオブジェクトが分裂した欠陥構造を持つ
+ *  （2026-08-13実機テストで発覚。pypdfで両
  *  オブジェクトの間接参照番号が異なることを実測確認済み）ため、高レベルAPIで
  *  書き込んだ値がページのAnnots側（一部ビューアが実際の描画に使う側）に反映されず、
  *  不具合の一因にもなっていた（旧gnrForceCheckboxAppearanceState/
@@ -10267,6 +10582,24 @@ function gnrGeneratePdf() {
     }
 
     PDFLib.PDFDocument.load(templateBytes).then(function(templateDoc) {
+      // 様式のバージョン（'submitter'旧版／'certifier'新版）を実際に読み込んだ
+      // テンプレートから判別する（2026-09-25対応）。差し替え時点（gnrHandleFileSelect）
+      // で必須フィールドの存在は確認済みだが、生成時点で改めて実測することで、
+      // 差し替え・リセットのタイミングのズレがあっても常に「今読み込んだ様式」に
+      // 正しく対応する。判別できない場合は書き込み先フィールド名を決められないため、
+      // ここで生成を中断する（黙って旧版のフィールド名で試みてthrowさせない）。
+      // 2026-09-25再改修: バージョンの判定だけでなく、実際に書き込むべき具体的な
+      // フィールド名（候補名リストとの完全一致で解決した結果）も同時に得る
+      // （gnrDetectFormVersion()だけでは'certifier'内の変種＝中井さん提供版／
+      // 公式APAC版のどちらの実フィールド名を使うかまでは決まらないため）。
+      var resolved = gnrResolveFieldMapFromDoc(templateDoc);
+      if (!resolved.version) {
+        throw new Error('様式PDFのバージョンを判別できませんでした（想定と異なるフォーム項目です）。差し替えた様式を確認するか、様式を同梱のものにリセットしてから再度お試しください。');
+      }
+      state.gnr.templateVersion = resolved.version; // 生成時点の実測結果でキャッシュを最新化する
+      var fieldMap = resolved.map;
+      var partVLabels = gnrPartVLabels(); // 直前でtemplateVersionを更新したため、この時点の値を反映する
+
       // 欄のフィット判定用フォント。テンプレート（差し替え可）の実測に使うだけで、
       // 実際の描画は後段でoutDocに埋め込んだ別インスタンスを使う（標準フォントの
       // メトリクスはどちらのドキュメントに埋め込んでも同じ値になる）。
@@ -10274,16 +10607,16 @@ function gnrGeneratePdf() {
         var form = templateDoc.getForm();
 
         var fieldPlan = [
-          { name: GNR_FIELD.tracking,    value: f.tracking,        label: 'Tracking number' },
-          { name: GNR_FIELD.date,        value: f.date,            label: 'Date' },
-          { name: GNR_FIELD.intendedUse, value: f.intendedUse,     label: 'Intended use code' },
-          { name: GNR_FIELD.description, value: f.description,     label: 'Description' },
-          { name: GNR_FIELD.companyName, value: f.companyName,     label: '35 Submitter company name' },
-          { name: GNR_FIELD.title,       value: f.submitterTitle,  label: '36 Submitter title' },
-          { name: GNR_FIELD.name,        value: f.submitterName,   label: '37 Submitter name' },
-          { name: GNR_FIELD.phone,       value: f.submitterPhone,  label: '38 Submitter phone number' },
-          { name: GNR_FIELD.email,       value: f.submitterEmail,  label: '39 Submitter email address' },
-          { name: GNR_FIELD.date40,      value: f.submitterDate,   label: '40 Date' }
+          { name: fieldMap.tracking,    value: f.tracking,        label: 'Tracking number' },
+          { name: fieldMap.date,        value: f.date,            label: 'Date' },
+          { name: fieldMap.intendedUse, value: f.intendedUse,     label: 'Intended use code' },
+          { name: fieldMap.description, value: f.description,     label: 'Description' },
+          { name: fieldMap.companyName, value: f.companyName,     label: partVLabels.companyName },
+          { name: fieldMap.title,       value: f.submitterTitle,  label: partVLabels.title },
+          { name: fieldMap.name,        value: f.submitterName,   label: partVLabels.name },
+          { name: fieldMap.phone,       value: f.submitterPhone,  label: partVLabels.phone },
+          { name: fieldMap.email,       value: f.submitterEmail,  label: partVLabels.email },
+          { name: fieldMap.date40,      value: f.submitterDate,   label: partVLabels.date40 }
         ];
 
         // 1) 各欄が実際に収まるフォントサイズを実測で求める（フィット判定のロジック
@@ -10297,6 +10630,14 @@ function gnrGeneratePdf() {
         var plan = [];
         fieldPlan.forEach(function(item) {
           if (!item.value) return;
+          if (!item.name) {
+            // 候補名リストのどれとも一致せず論理項目が未解決（現状把握している
+            // 3変種ではここに来ることはないが、将来の未知の変種に備えた安全網）。
+            // pdf-libのgetTextField(null)がthrowする前にここで検知し、
+            // わかりやすいエラーメッセージで生成を止める（黙って値を捨てない）。
+            errors.push(item.label + ' に対応する欄がこの様式PDFに見つかりませんでした。');
+            return;
+          }
           var field = form.getTextField(item.name);
           var rect = gnrGetFieldRect(field);
           var maxWidth = rect != null ? Math.max(rect.width - GNR_FIT_PADDING_X, 1) : null;
@@ -10315,18 +10656,28 @@ function gnrGeneratePdf() {
 
         // Option AチェックボックスのRectも読んでおく（差し替え様式に存在しなければ
         // form.getCheckBox()がここでthrowし、以降の描画処理には進まない）。
-        var optionARect = gnrGetFieldRect(form.getCheckBox(GNR_FIELD.optionA));
+        var optionARect = gnrGetFieldRect(form.getCheckBox(fieldMap.optionA));
 
         // 2) 焼き付け先の新規PDFを作る。TSCA機能のtscaGeneratePdf()と同じ「新規PDFへ
-        //    様式ページだけコピーし、Widget注釈を除去してから直接描画」パターン
+        //    様式ページをコピーし、Widget注釈を除去してから直接描画」パターン
         //    （このgnrGeneratePdf()コメント冒頭・gnrRemoveWidgetAnnots()参照）。
+        //    2026-09-25対応: 新版の様式PDFはページ1が記入対象の様式、ページ2〜4が
+        //    フィールドを持たない日本語訳の説明ページ（pypdfで実測・Annots無しを確認済み）
+        //    という4ページ構成で配布される。旧版は1ページのみ。差し替え様式のページ数に
+        //    かかわらず「全ページをコピーして出力に残す（説明ページを黙って捨てない）・
+        //    値の焼き込みとOption Aチェックの描画は常にページ0（様式ページ）のみに行う」
+        //    という方針にするため、[0]固定ではなく実際のページ数ぶんコピーする。
         return PDFLib.PDFDocument.create().then(function(outDoc) {
-          return outDoc.copyPages(templateDoc, [0]).then(function(copiedPages) {
-            outDoc.addPage(copiedPages[0]);
-            gnrRemoveWidgetAnnots(copiedPages[0].node, outDoc.context);
+          var pageIndices = templateDoc.getPages().map(function(_page, i) { return i; });
+          return outDoc.copyPages(templateDoc, pageIndices).then(function(copiedPages) {
+            copiedPages.forEach(function(p) { outDoc.addPage(p); });
+            // Widget注釈の除去は様式ページ（ページ0）が主目的だが、念のため全ページに
+            // 適用する（説明ページにはそもそもAnnotsが無いため実害は無い。将来様式の
+            // レイアウトが変わってもこの処理で安全側に倒れるようにするため）。
+            copiedPages.forEach(function(p) { gnrRemoveWidgetAnnots(p.node, outDoc.context); });
 
             return outDoc.embedFont(PDFLib.StandardFonts.Helvetica).then(function(drawFont) {
-              var page = outDoc.getPage(0);
+              var page = outDoc.getPage(0); // 値の焼き込み・Option Aチェックは常にページ0（様式ページ）のみ
               var black = PDFLib.rgb(0, 0, 0);
 
               // 3) フィット判定を通過した欄をすべて紙面へ直接焼き付ける。
@@ -10552,7 +10903,8 @@ function gnrRunAiFromPageFlow(btn, msg) {
           return;
         }
         // gnrFinalizeAiDescriptionがerrText無しで返す時点で
-        // finalDescription.length <= GNR_DESCRIPTION_STRICT_MAX(60) < GNR_DESCRIPTION_GUIDE_MAX(70)
+        // finalDescription.length <= gnrDescriptionLimits().strictMax < gnrDescriptionLimits().guideMax
+        // （様式バージョンに対応する上限。submitter=60/70・certifier=30/35のいずれか）
         // が保証されるため、目安超過の警告は不要（常に目安以内で収まっている）。
         aiMsg2.style.display = 'none';
       });
