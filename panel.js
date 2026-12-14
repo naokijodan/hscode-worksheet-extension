@@ -5,6 +5,9 @@
  * オフライン動作・AIなし・Vanilla JS
  */
 
+// OpenAI Chat Completions で使うモデル名（全6か所で共通）。
+const OPENAI_MODEL = 'gpt-6-luna';
+
 // -------------------------------------------------------
 // 状態管理
 // -------------------------------------------------------
@@ -3703,7 +3706,8 @@ function callOpenAI(pageInfo, cb) {
       'Authorization': 'Bearer ' + state.openaiKey
     },
     body: JSON.stringify({
-      model: 'gpt-5.4',
+      model: OPENAI_MODEL,
+      reasoning_effort: 'none',
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userContent }
@@ -3811,7 +3815,8 @@ function callOpenAIReselect(pageInfo, aiClean, candidates, cb) {
       'Authorization': 'Bearer ' + state.openaiKey
     },
     body: JSON.stringify({
-      model: 'gpt-5.4',
+      model: OPENAI_MODEL,
+      reasoning_effort: 'none',
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userContent }
@@ -4468,7 +4473,8 @@ function tscaCallAiJson(systemPrompt, userContent, cb) {
       'Authorization': 'Bearer ' + state.openaiKey
     },
     body: JSON.stringify({
-      model: 'gpt-5.4',
+      model: OPENAI_MODEL,
+      reasoning_effort: 'none',
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userContent }
@@ -7569,7 +7575,8 @@ function callOpenAIWatch(pageInfo, cb) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + state.openaiKey },
     body: JSON.stringify({
-      model: 'gpt-5.4',
+      model: OPENAI_MODEL,
+      reasoning_effort: 'none',
       messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userMessageContent }],
       max_completion_tokens: 400
     })
@@ -7846,7 +7853,8 @@ function fedexOpenAiJsonCall(systemPrompt, userContent, cb) {
       'Authorization': 'Bearer ' + state.openaiKey
     },
     body: JSON.stringify({
-      model: 'gpt-5.4',
+      model: OPENAI_MODEL,
+      reasoning_effort: 'none',
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userContent }
@@ -10148,7 +10156,8 @@ function gnrCallAiJson(systemPrompt, userContent, cb) {
       'Authorization': 'Bearer ' + state.openaiKey
     },
     body: JSON.stringify({
-      model: 'gpt-5.4',
+      model: OPENAI_MODEL,
+      reasoning_effort: 'none',
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userContent }
